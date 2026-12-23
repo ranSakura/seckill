@@ -22,3 +22,5 @@ logs/
 
 # ---------- Test / coverage ----------
 jacoco.exec
+__pycache__/
+*.py[cod]
