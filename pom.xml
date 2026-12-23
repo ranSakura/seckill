@@ -13,9 +13,9 @@
 
     <groupId>com.example</groupId>
     <artifactId>seckill-system</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
     <name>seckill-system</name>
-    <description>Spring Boot 秒杀系统 - Day 1 工程骨架与基础模块</description>
+    <description>Spring Boot 秒杀系统 - Day 2 Redis 预扣与 RabbitMQ 异步下单</description>
 
     <properties>
         <java.version>17</java.version>
@@ -55,6 +55,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!-- RabbitMQ：异步下单、发布确认与手动 ACK 消费 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-amqp</artifactId>
         </dependency>
 
         <!-- 密码哈希：只引入 crypto，不引入 Spring Security 全家桶 -->

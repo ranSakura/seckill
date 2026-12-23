@@ -39,4 +39,19 @@ public final class RedisKeys {
     public static String compensateKey(String orderNo) {
         return PREFIX + "compensate:" + orderNo;
     }
+
+    /** 排队中订单快照：seckill:queued:{orderNo}，在消息落库前供订单查询返回 QUEUED。 */
+    public static String queuedOrderKey(String orderNo) {
+        return PREFIX + "queued:" + orderNo;
+    }
+
+    /** 订单号日序列：seckill:seq:order:{yyyyMMdd}，使用 INCR 生成当日唯一序号。 */
+    public static String orderSeqKey(String date) {
+        return PREFIX + "seq:order:" + date;
+    }
+
+    /** 用户固定窗口限流键：seckill:limit:user:{userId}:{epochSecond}。 */
+    public static String rateLimitKey(Long userId, long window) {
+        return PREFIX + "limit:user:" + userId + ":" + window;
+    }
 }

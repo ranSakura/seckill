@@ -25,6 +25,24 @@ spring:
       database: 0
       timeout: 3s
       connect-timeout: 2s
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    # 与 docker-compose.yml 的 RabbitMQ 默认账号保持一致
+    username: ${RABBITMQ_USERNAME:seckill}
+    password: ${RABBITMQ_PASSWORD:seckill123}
+    virtual-host: ${RABBITMQ_VHOST:/}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        acknowledge-mode: manual
+        prefetch: 20
+        concurrency: 4
+        max-concurrency: 8
+        default-requeue-rejected: false
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: Asia/Shanghai
@@ -70,8 +88,8 @@ management:
 info:
   app:
     name: seckill-system
-    version: 0.1.0
-    stage: day1
+    version: 0.2.0
+    stage: day2
 
 seckill:
   jwt:
@@ -83,6 +101,17 @@ seckill:
     activity-ttl: 10m
     activity-null-ttl: 60s
     jitter-seconds: 120
+  order:
+    # 订单待支付截止时间（Day 4 超时关单会使用）
+    pay-timeout: 30m
+    # 等待 RabbitMQ publisher confirm 的最大时间
+    publish-timeout: 5s
+    # 消费系统异常时本地重试次数与退避基数
+    consumer-max-attempts: 3
+    consumer-retry-backoff: 200ms
+  limiter:
+    # 单用户每自然秒最多发起的抢购请求数（固定窗口，Lua 原子实现）
+    user-per-second: 5
 
 logging:
   level:

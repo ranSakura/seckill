@@ -1,5 +1,6 @@
--- Seckill System - Day 1 初始化脚本
+-- Seckill System - Day 1–Day 2 初始化脚本
 -- 适用：MySQL 8.0+（CHECK 约束需要 8.0.16+；本脚本可重复执行，且不会删除已有数据）
+-- 表：用户、活动、优惠券、订单；Day 2 新增 t_order。
 -- 默认管理员账号：admin / Admin@123456（仅用于本地开发，请勿用于生产）
 
 SET NAMES utf8mb4;
@@ -59,6 +60,29 @@ CREATE TABLE IF NOT EXISTS t_seckill_coupon
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci COMMENT = '秒杀优惠券表';
+
+CREATE TABLE IF NOT EXISTS t_order
+(
+    id          BIGINT         NOT NULL AUTO_INCREMENT COMMENT '订单ID',
+    order_no    VARCHAR(32)    NOT NULL COMMENT '订单号（业务唯一）',
+    user_id     BIGINT         NOT NULL COMMENT '用户ID',
+    activity_id BIGINT         NOT NULL COMMENT '活动ID',
+    coupon_id   BIGINT         NOT NULL COMMENT '优惠券ID',
+    amount      DECIMAL(10, 2) NOT NULL COMMENT '抢购价快照（元）',
+    status      TINYINT        NOT NULL DEFAULT 0 COMMENT '0 待支付，1 已支付，2 已关闭',
+    expire_at   DATETIME       NOT NULL COMMENT '支付截止时间',
+    paid_at     DATETIME       DEFAULT NULL COMMENT '支付时间',
+    closed_at   DATETIME       DEFAULT NULL COMMENT '关闭时间',
+    created_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_order_no (order_no),
+    UNIQUE KEY uk_user_activity (user_id, activity_id),
+    KEY idx_order_status_expire (status, expire_at),
+    KEY idx_order_user_created (user_id, created_at)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci COMMENT = '秒杀订单表（一人一活动的最终兜底约束）';
 
 -- 种子管理员：admin / Admin@123456
 -- INSERT IGNORE：重复执行不会覆盖已经修改过的管理员密码。

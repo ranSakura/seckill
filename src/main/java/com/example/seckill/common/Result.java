@@ -23,6 +23,10 @@ public class Result<T> {
         return new Result<>(ErrorCode.SUCCESS.getCode(), ErrorCode.SUCCESS.getMessage(), data, System.currentTimeMillis());
     }
 
+    public static <T> Result<T> success(String message, T data) {
+        return new Result<>(ErrorCode.SUCCESS.getCode(), message, data, System.currentTimeMillis());
+    }
+
     public static <T> Result<T> success() {
         return success(null);
     }
