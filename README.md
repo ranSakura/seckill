@@ -2,7 +2,7 @@
 
 一个面向校招/实习后端岗位的完整秒杀项目：采用 Spring Boot 单体分层架构，聚焦高并发场景下的库存一致性、幂等与可靠性设计。
 
-> 当前进度：**Day 1 已完成**——工程骨架、认证、活动查询与管理、缓存预热、接口文档、单元测试与端到端验收脚本均已就绪。Day 2 起接入 Redis + Lua 秒杀主链路。
+> 当前进度：**Day 1 已完成**——工程骨架、认证、活动查询与管理、缓存预热、接口文档、单元测试与端到端验收脚本均已就绪。该版本已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）环境下完成实际验收：17 个单元测试与 44 项冒烟检查全部通过。Day 2 起接入 Redis + Lua 秒杀主链路。
 
 ## Day 1 能力清单
 
@@ -62,7 +62,7 @@ Controller ──▶ Service ──▶ Mapper ──▶ MySQL
 ### 1. 启动中间件（Docker Compose）
 
 ```bash
-cp .env.example .env          # PowerShell: Copy-Item .env.example .env
+cp .env.example .env          # PowerShell: if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up -d
 docker compose ps             # 等待 mysql、redis、rabbitmq 变为 healthy
 ```
@@ -80,6 +80,8 @@ Get-Content .\db\init.sql -Raw | docker compose exec -T mysql mysql -uroot -proo
 ```
 
 > 需要彻底重置本地数据时执行 `docker compose down -v && docker compose up -d`（会清空数据）。冒烟脚本会写入测试用户与活动，请只在本地开发库运行。
+>
+> 本仓库已在 Docker Compose 环境实测：`seckill-mysql`、`seckill-redis`、`seckill-rabbitmq` 三个容器均为 `healthy`，应用使用默认连接参数启动成功，44 项冒烟检查全部通过。详细记录见 [docs/day1-report.md](docs/day1-report.md)。
 
 ### 2. 启动应用
 
@@ -103,7 +105,26 @@ Windows PowerShell：
 
 默认管理员（仅本地开发使用）：`admin` / `Admin@123456`。
 
-### 3. 使用本机 MySQL / Redis（不用 Docker）
+### 3. 在 IntelliJ IDEA 中打开并运行
+
+本仓库可以直接作为 Maven 项目在 IntelliJ IDEA 中打开。
+
+1. 先按上面的步骤启动 Docker Compose 中间件，确认三个容器均为 `healthy`。
+2. 在 IDEA 中选择 **File > Open**，打开 `seckill` 文件夹（项目根目录，不是它的上级目录）。也可以从命令行启动 IDEA 并打开项目：
+
+   ```powershell
+   & 'D:\program\IntelliJ IDEA\bin\idea64.exe' 'C:\Users\31902\Documents\deepseek-harness\default-workspace\seckill'
+   ```
+
+   `idea64.exe` 的路径以本机实际安装位置为准。
+3. 首次打开时如果提示信任项目，选择信任。若 Maven 项目没有自动导入，在项目视图中右键 `pom.xml` → **Add as Maven Project**，等待右下角依赖下载完成。
+4. 配置 JDK 17：**File > Project Structure > Project**，SDK 选择 JDK 17（本机已有 `D:\Java\Java17`），Language level 选择 17；Maven 设置中保持使用项目自带的 Maven Wrapper（`Use Maven wrapper`）。
+5. 打开 `src/main/java/com/example/seckill/SeckillApplication.java`，点击 `main` 方法左侧的绿色运行按钮。默认配置会直接连接 Docker Compose 的 MySQL（`localhost:3306`）与 Redis（`localhost:6379`），不需要设置 `DB_URL` 等环境变量。
+6. 看到日志 `Started SeckillApplication` 后，访问 <http://localhost:8080/doc.html>。如果 Windows 控制台中文日志乱码，在运行配置的 VM options 中加入 `-Dfile.encoding=UTF-8`。
+
+> IDEA 生成的 `.idea/` 目录和 `*.iml` 文件已在 `.gitignore` 中忽略，不会进入 Git。运行前确认没有其他进程占用 8080 端口。
+
+### 4. 使用本机 MySQL / Redis（不用 Docker）
 
 先创建库表并启动 Redis：
 
@@ -179,7 +200,7 @@ python scripts/day1-smoke-test.py --help
 
 常用参数：`--base-url`、`--admin-username`、`--admin-password`、`--redis-host`、`--redis-port`、`--skip-redis`、`--skip-health`。脚本会用随机用户名注册并创建一个活动，不做数据清理。
 
-本次交付在 Windows + 本机 MySQL 9.2 + Redis 5.0.14.1 上完成了真实启动、单元测试与全流程冒烟验收（开发机无 Docker，Compose 文件未在本机实际拉起）；过程、证据与已知限制记录在 [docs/day1-report.md](docs/day1-report.md)。
+本次交付先后在 Windows + 本机 MySQL 9.2 + Redis 5.0.14.1，以及 Windows + Docker Compose（MySQL 8.0.46 + Redis 7.2-alpine + RabbitMQ 3.13-management-alpine）上完成了真实启动、单元测试与全流程冒烟验收；Docker 环境下三个容器均为 `healthy`、应用使用默认配置启动、44 项冒烟检查全部通过。过程、证据与已知限制记录在 [docs/day1-report.md](docs/day1-report.md)。
 
 ## 项目结构
 
