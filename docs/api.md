@@ -1,4 +1,4 @@
-# 接口文档（Day 1）
+# 接口文档（Day 1–Day 2）
 
 Base URL：`http://localhost:8080`
 
@@ -21,7 +21,7 @@ Base URL：`http://localhost:8080`
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `code` | int | `0` 成功；非 `0` 为业务错误码，见第 6 节 |
+| `code` | int | `0` 成功；非 `0` 为业务错误码，见第 7 节 |
 | `message` | string | 成功时为 `success`；失败时为具体提示或错误码默认文案 |
 | `data` | any | 业务数据；失败时为 `null` |
 | `timestamp` | long | 服务端毫秒时间戳 |
@@ -38,8 +38,8 @@ Base URL：`http://localhost:8080`
 | --- | --- | --- |
 | 公开 | `POST /api/v1/auth/register`、`POST /api/v1/auth/login` | 注册、登录 |
 | 公开 | `GET /api/v1/activities`、`GET /api/v1/activities/{id}` | 活动列表、详情 |
-| 需要登录 | 其他 `/api/v1/**` | 当前包括 `GET /api/v1/auth/me` |
-| 需要 ADMIN | `/api/v1/admin/**` | 当前包括活动创建、发布 |
+| 需要登录 | 其他 `/api/v1/**` | 当前包括 `GET /api/v1/auth/me`、抢购下单、订单查询、我的订单 |
+| 需要 ADMIN | `/api/v1/admin/**` | 当前包括活动创建、发布、活动库存与订单统计 |
 
 无 Token / Token 无效返回 `4010`；普通用户访问管理端返回 `4030`。公开接口即使携带无效的 `Authorization` 头也不会被拦截器拒绝。
 
@@ -342,7 +342,232 @@ curl http://localhost:8080/api/v1/auth/me \
 
 > 一致性说明：数据库与 Redis 之间没有分布式事务。上面的补偿能覆盖大部分普通异常，但进程崩溃、Redis 响应丢失或补偿本身失败时，可能出现“活动已发布但库存未预热/已被预热的库存与状态不一致”。日志会标记需要人工检查；后续迭代考虑本地消息表、重试任务或对账修复。详细分析见 [architecture.md](architecture.md)。
 
-## 5. 调用示例
+## 5. 秒杀与订单（Day 2）
+
+> 秒杀下单是异步流程：`POST /api/v1/seckill/{activityId}/orders` 返回的 `QUEUED` 仅表示 Redis 预扣成功、消息已发出，此时订单尚未写入数据库。后台消费者完成库存 CAS 与订单插入后，单条订单查询会返回 `PENDING`。当前版本没有支付、关单接口，因此落库订单只会处于 `PENDING`；`PAID` / `CLOSED` 是后续状态流转预留。
+
+### 5.1 提交抢购订单
+
+`POST /api/v1/seckill/{activityId}/orders` · 需要登录 · 无请求体
+
+路径参数：
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `activityId` | long | 活动 ID，必须大于 0 |
+
+首次提交成功：
+
+```json
+{
+  "code": 0,
+  "message": "抢购成功，订单处理中",
+  "data": {
+    "orderNo": "S2026122509300000000001",
+    "status": "QUEUED"
+  },
+  "timestamp": 1798000000000
+}
+```
+
+同一用户重复提交同一活动（幂等返回同一订单号）：
+
+```json
+{
+  "code": 0,
+  "message": "您已抢购过该活动，请勿重复提交",
+  "data": {
+    "orderNo": "S2026122509300000000001",
+    "status": "QUEUED"
+  },
+  "timestamp": 1798000000000
+}
+```
+
+失败场景：
+
+| code | 典型 message | 触发条件 |
+| --- | --- | --- |
+| 4001 | 活动ID不合法 | `activityId` 小于等于 0 |
+| 4010 | 未登录或登录已失效 | 未携带有效 Token |
+| 4040 | 活动不存在 | 活动不存在、是草稿或未发布 |
+| 4290 | 请求过于频繁，请稍后重试 | 同一用户在同一自然秒内的抢购请求超过 5 次 |
+| 6001 | 活动未开始 | 当前时间早于活动开始时间 |
+| 6002 | 活动已结束 | 活动状态为已结束，或当前时间已达到结束时间 |
+| 6003 | 优惠券已抢光 | Redis 库存为 0 |
+| 5000 | 活动库存未预热，请稍后重试 | 活动已发布但 `seckill:stock:{id}` 不存在或格式异常 |
+| 5000 | 下单消息发送失败，请稍后重试 | RabbitMQ 发送异常、确认超时或消息被退回；服务端会尝试回滚 Redis 预扣 |
+| 5000 | 订单状态异常，请稍后重试 | 命中重复判断但读取不到已有订单映射等异常状态 |
+
+处理流程与语义：
+
+1. 先按登录用户执行每秒 5 次的固定窗口限流；任意一次 Redis 限流失败都会 fail-closed，返回 `5000`，不会降级放行。
+2. 校验活动存在、已发布、处于开始/结束时间窗口内；再执行 `seckill.lua`，原子完成“库存校验、一人一单校验、库存预扣、记录已购用户、写入 `userId → orderNo` 映射”。
+3. 预扣成功后生成订单消息，发送到 RabbitMQ 并等待 publisher confirm（默认最多 5 秒）；发送失败或超时会调用 `rollback.lua` 归还库存并删除排队快照。
+4. 返回 `QUEUED` 后，客户端应通过单条订单查询轮询结果。重复请求不会进入 Lua 扣库存分支，而是直接返回已存在的订单号。
+5. 订单最终是否成功以数据库订单和订单查询结果为准；`QUEUED` 不是订单已创建。
+
+### 5.2 查询单条订单
+
+`GET /api/v1/orders/{orderNo}` · 需要登录
+
+路径参数：
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `orderNo` | string | 订单号 |
+
+只能查询当前登录用户自己的订单。订单不存在、属于他人、或尚未落库且没有匹配的排队快照时，统一返回 `4040`“订单不存在”，避免暴露他人订单是否存在。
+
+已落库订单示例：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "orderNo": "S2026122509300000000001",
+    "status": "PENDING",
+    "statusText": "待支付",
+    "activityId": 1,
+    "couponId": 1,
+    "amount": 0.00,
+    "expireAt": "2026-12-25 10:00:00",
+    "paidAt": null,
+    "closedAt": null,
+    "createdAt": "2026-12-25 09:30:00"
+  },
+  "timestamp": 1798000000000
+}
+```
+
+尚未落库但排队快照存在时的响应：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "orderNo": "S2026122509300000000001",
+    "status": "QUEUED",
+    "statusText": "排队中"
+  },
+  "timestamp": 1798000000000
+}
+```
+
+此时 `data` 只填充 `orderNo`、`status`、`statusText`，其余字段为空。错误码：`4010` 未登录；`4040` 订单不存在/不属于当前用户；`5000` 订单查询服务暂不可用（例如 Redis 读取排队快照失败）。
+
+订单状态：
+
+| status | statusText | 含义 |
+| --- | --- | --- |
+| `QUEUED` | 排队中 | Redis 排队快照存在，订单尚未落库 |
+| `PENDING` | 待支付 | 已落库，数据库 `t_order.status = 0` |
+| `PAID` | 已支付 | 后续支付接口实现后出现（`status = 1`） |
+| `CLOSED` | 已关闭 | 后续关单接口实现后出现（`status = 2`） |
+
+### 5.3 查询我的订单
+
+`GET /api/v1/users/me/orders?page=1&size=10` · 需要登录
+
+| 参数 | 默认值 | 规则 |
+| --- | --- | --- |
+| `page` | `1` | 必须大于 0 |
+| `size` | `10` | 1–50 |
+
+只返回当前用户已经落库的订单，按创建时间倒序、ID 倒序；不包含仍在排队的 `QUEUED` 订单。返回 `PageResult`：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "records": [
+      {
+        "orderNo": "S2026122509300000000001",
+        "status": "PENDING",
+        "statusText": "待支付",
+        "activityId": 1,
+        "couponId": 1,
+        "amount": 0.00,
+        "expireAt": "2026-12-25 10:00:00",
+        "paidAt": null,
+        "closedAt": null,
+        "createdAt": "2026-12-25 09:30:00"
+      }
+    ],
+    "total": 1,
+    "page": 1,
+    "size": 10,
+    "pages": 1
+  },
+  "timestamp": 1798000000000
+}
+```
+
+错误码：`4001` 页码或每页条数不合法；`4010` 未登录。
+
+### 5.4 活动库存与订单统计
+
+`GET /api/v1/admin/activities/{id}/stats` · 需要 ADMIN
+
+返回活动总库存、数据库剩余库存、Redis 库存与已购用户数，以及各状态订单数量；用于 Day 2 对账验收和调试。
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "totalStock": 100,
+    "dbStock": 0,
+    "redisStock": 0,
+    "redisUsers": 100,
+    "orderCount": 100,
+    "pendingCount": 100,
+    "paidCount": 0,
+    "closedCount": 0
+  },
+  "timestamp": 1798000000000
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `totalStock` | 优惠券总库存 |
+| `dbStock` | 数据库 `available_stock` |
+| `redisStock` | `seckill:stock:{id}`；活动未预热或 Redis 不可用时为 `null` |
+| `redisUsers` | `seckill:users:{id}` 的 SCARD；Redis 不可用时为 `null` |
+| `orderCount` | 该活动全部已落库订单数 |
+| `pendingCount` / `paidCount` / `closedCount` | 状态为 0 / 1 / 2 的订单数 |
+
+说明：数据库计数与 Redis 库存是多次独立读取，不是同一个事务快照；该接口用于对账与演示，不应当作为强一致依据。错误码：`4001` 活动 ID 不合法；`4010` 未登录；`4030` 非管理员；`4040` 活动或优惠券不存在。
+
+### 5.5 异步订单消息与 RabbitMQ 拓扑
+
+创建订单消息由 `OrderMessageProducer` 发送，消费者为 `OrderMessageConsumer`。消息体字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `orderNo` | string | 订单号，同时作为消息 ID 与幂等键 |
+| `userId` | long | 抢购用户 ID |
+| `activityId` | long | 活动 ID |
+| `couponId` | long | 优惠券 ID |
+| `amount` | number | 抢购价快照（元） |
+| `createTime` | datetime | 抢购消息创建时间，格式 `yyyy-MM-dd HH:mm:ss` |
+
+RabbitMQ 拓扑：
+
+| 类型 | 名称 | 说明 |
+| --- | --- | --- |
+| Direct Exchange | `seckill.order.exchange` | 业务交换机 |
+| Queue | `seckill.order.queue` | 订单队列，routing key `seckill.order.create`，绑定业务交换机 |
+| Direct Exchange | `seckill.order.dlx.exchange` | 死信交换机 |
+| Queue | `seckill.order.dlx.queue` | 死信队列，routing key `seckill.order.dead` |
+
+消费者使用手动 ACK、prefetch 20、并发 4–8、`default-requeue-rejected=false`。业务失败会尝试 Redis 补偿后 ACK；系统异常本地重试（默认 3 次，退避基数 200ms）后 `nack(requeue=false)` 进入 DLQ。可通过 RabbitMQ 管理台 <http://localhost:15672>（本地默认 `seckill` / `seckill123`）查看队列堆积、消费者数量与死信。可靠性边界见 [architecture.md](architecture.md)。
+
+## 6. 调用示例
 
 以下以 Linux/macOS/Git Bash 的 `curl` 为例（需要 `jq` 提取 Token；没有 `jq` 时可手工复制响应中的 Token）：
 
@@ -380,26 +605,45 @@ curl -s -X POST "$BASE/api/v1/admin/activities/1/publish" \
 # 7) 公开查询列表与详情
 curl -s "$BASE/api/v1/activities?page=1&size=10"
 curl -s "$BASE/api/v1/activities/1"
+
+# 8) 抢购（活动需已发布、已到开始时间、未结束且有库存；把 1 替换为实际活动 ID）
+curl -s -X POST "$BASE/api/v1/seckill/1/orders" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 9) 查询订单（把 <orderNo> 替换为上一步返回的 data.orderNo）
+# 刚提交时可能返回 QUEUED；短暂轮询后通常返回 PENDING
+curl -s "$BASE/api/v1/orders/<orderNo>" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 10) 我的订单（只包含已落库订单）
+curl -s "$BASE/api/v1/users/me/orders?page=1&size=10" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 11) 管理端库存与订单对账（把 1 替换为实际活动 ID）
+curl -s "$BASE/api/v1/admin/activities/1/stats" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+> 要让上面的抢购示例成功，活动必须处于可抢购窗口内。第 5 步示例中的日期是固定示例值；实际演示时请把 `startTime` 设为当前时间之前、`endTime` 设为当前时间之后，或使用已经存在的进行中活动。重复执行第 8 步会返回 `code=0` 和同一 `orderNo`，可用于验证幂等；同一用户每秒超过 5 次请求会返回 `4290`。
 
 PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并显式设置 `-ContentType 'application/json; charset=utf-8'`，避免 PowerShell 对引号与 JSON 的转义差异。
 
-## 6. 错误码
+## 7. 错误码
 
-| code | 名称 | 含义 | Day 1 是否触发 |
+| code | 名称 | 含义 | 典型触发场景 |
 | --- | --- | --- | --- |
-| 0 | SUCCESS | 成功 | 是 |
-| 4001 | PARAM_ERROR | 参数校验失败 / 登录用户名或密码错误 | 是 |
-| 4010 | UNAUTHORIZED | 未登录、Token 过期或无效 | 是 |
-| 4030 | FORBIDDEN | 无权限 / 账号禁用 | 是 |
-| 4040 | NOT_FOUND | 资源不存在 | 是 |
-| 4090 | CONFLICT | 请求冲突、重复提交 | 是（重复用户名、重复发布） |
-| 4290 | TOO_MANY_REQUESTS | 请求过于频繁 | 预留，Day 1 无限流 |
-| 5000 | SYSTEM_ERROR | 系统异常 / 发布预热失败 | 是 |
-| 6001 | ACTIVITY_NOT_STARTED | 活动未开始 | 预留，Day 2 |
-| 6002 | ACTIVITY_ENDED | 活动已结束 | 是（发布校验） |
-| 6003 | STOCK_EMPTY | 优惠券已抢光 | 预留，Day 2 |
-| 6004 | ORDER_STATUS_INVALID | 订单状态不允许当前操作 | 预留，Day 4 |
+| 0 | SUCCESS | 成功 | 正常响应；重复抢购也返回 0 与同一订单号 |
+| 4001 | PARAM_ERROR | 参数校验失败 / 登录用户名或密码错误 | 注册登录校验、活动入参、抢购活动 ID 不合法、订单分页参数越界 |
+| 4010 | UNAUTHORIZED | 未登录、Token 过期或无效 | 所有需要登录的接口 |
+| 4030 | FORBIDDEN | 无权限 / 账号禁用 | 普通用户访问管理端接口 |
+| 4040 | NOT_FOUND | 资源不存在 | 活动不存在/未发布、订单不存在或不属于当前用户、统计活动/优惠券不存在 |
+| 4090 | CONFLICT | 请求冲突、重复提交 | 重复用户名、重复发布活动；重复抢购走幂等成功，不返回冲突 |
+| 4290 | TOO_MANY_REQUESTS | 请求过于频繁 | 单用户同一自然秒内抢购请求超过 5 次 |
+| 5000 | SYSTEM_ERROR | 系统异常 | 发布预热失败、Redis 限流/回滚异常、库存未预热、消息发送失败、订单查询 Redis 异常等 |
+| 6001 | ACTIVITY_NOT_STARTED | 活动未开始 | 抢购接口：当前时间早于活动开始时间 |
+| 6002 | ACTIVITY_ENDED | 活动已结束 | 抢购接口：活动已结束或达到结束时间；发布校验 |
+| 6003 | STOCK_EMPTY | 优惠券已抢光 | 抢购接口：Redis 库存不足；消费端数据库 CAS 不足会走补偿路径，不直接返回给抢购响应 |
+| 6004 | ORDER_STATUS_INVALID | 订单状态不允许当前操作 | 预留；后续支付/关单接口使用 |
 
 错误响应示例：
 
@@ -412,14 +656,15 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 }
 ```
 
-## 7. 其他端点
+## 8. 其他端点
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /actuator/health` | 健康检查，包含 `db`、`redis`、`diskSpace`、`ping` 等组件；`redis` 由自定义 `RedisPingHealthIndicator` 只发送 PING，避免旧版 Redis 的 INFO 输出导致误报 |
-| `GET /actuator/info` | 应用版本与阶段信息 |
+| `GET /actuator/health` | 健康检查，包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件；`redis` 由自定义 `RedisPingHealthIndicator` 只发送 PING，避免旧版 Redis 的 INFO 输出导致误报；`rabbit` 由 Spring Boot AMQP 健康检查提供 |
+| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.2.0`、`stage=day2` |
 | `GET /v3/api-docs` | OpenAPI 3 JSON |
 | `GET /doc.html` | Knife4j 页面 |
+| `http://localhost:15672` | RabbitMQ 管理台（本地默认 `seckill` / `seckill123`），非 Spring Boot 端点 |
 
 健康检查的 `redis` 详情形如：
 
@@ -432,6 +677,7 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 }
 ```
 
-## 8. 变更记录
+## 9. 变更记录
 
 - **2026-12-23 · Day 1**：首次发布。认证、活动查询、管理端创建/发布、缓存与实时库存接口；统一错误码与文档。
+- **2026-12-24 · Day 2**：新增抢购下单、单条订单查询、我的订单分页、管理端活动统计接口；补充 `QUEUED` 异步语义、订单状态、幂等与限流错误码说明、RabbitMQ 消息与拓扑、调用示例；健康检查加入 RabbitMQ。

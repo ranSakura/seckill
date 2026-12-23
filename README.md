@@ -2,36 +2,53 @@
 
 一个面向校招/实习后端岗位的完整秒杀项目：采用 Spring Boot 单体分层架构，聚焦高并发场景下的库存一致性、幂等与可靠性设计。
 
-> 当前进度：**Day 1 已完成**——工程骨架、认证、活动查询与管理、缓存预热、接口文档、单元测试与端到端验收脚本均已就绪。该版本已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）环境下完成实际验收：17 个单元测试与 44 项冒烟检查全部通过。Day 2 起接入 Redis + Lua 秒杀主链路。
+> 当前进度：**Day 1–Day 2 已完成**。Day 2 已接入 Redis + Lua 原子预扣、一人一单、幂等下单映射、单用户限流、RabbitMQ 异步创建订单、订单查询与管理端对账统计。项目已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）环境下完成真实验收：**54 个测试通过、47 项 Day 2 验收检查通过、44 项 Day 1 冒烟回归通过**；200 并发抢 100 库存的结果为成功 100、售罄 100、无超卖与重复订单。Day 2 详细记录见 [docs/day2-report.md](docs/day2-report.md)。
 
-## Day 1 能力清单
+## 已实现能力
+
+### Day 1 基础能力
 
 - 统一响应 `Result{code, message, data, timestamp}`、全局异常处理、Jakarta Validation 参数校验
 - 用户注册（BCrypt 哈希）、登录（JWT，HS256）、获取当前用户
 - JWT 登录拦截器 + 管理端 ADMIN 角色拦截器，公开接口显式放行
-- 活动列表（分页、仅已发布/已结束）与活动详情
+- 活动列表（分页、非草稿）与活动详情
 - 活动详情 Cache Aside：空值缓存防穿透、随机 TTL 防雪崩、Redis 异常时降级查库
 - 管理端创建活动（活动 + 优惠券同事务）与发布预热（CAS 状态迁移 + Redis 库存写入 + 失败补偿）
 - Redis 库存 `seckill:stock:{id}` 作为详情页实时库存来源
 - Spring Boot Actuator 健康检查、Knife4j/OpenAPI 接口文档
 - MySQL 初始化脚本（可重复执行）、Docker Compose 本地编排、Maven Wrapper
-- 17 个单元测试 + Day 1 全流程冒烟脚本
+- 17 个基础单元测试 + Day 1 全流程冒烟脚本
+
+### Day 2 秒杀主链路
+
+- **Redis + Lua 原子预扣**：一次脚本调用完成库存校验、一人一单校验、库存扣减、已购用户记录与 `userId → orderNo` 幂等映射
+- **数据库最终兜底**：消费订单时使用 `available_stock >= 1` 的 CAS 扣减，配合 CHECK 约束与 `(user_id, activity_id)` 唯一索引，防止超卖与重复订单
+- **幂等提交**：同一用户重复抢同一活动返回同一个 `orderNo`；重复投递的消息按订单号幂等跳过
+- **单用户限流**：Lua 实现按自然秒的固定窗口限流，默认每用户每秒最多 5 次抢购请求（4290）
+- **RabbitMQ 异步下单**：发布确认 + return 回调 + 等待确认超时；业务队列配置 DLX/DLQ；消息 JSON 序列化
+- **手动 ACK 消费者**：字段校验、业务失败触发 Redis 补偿、系统异常本地退避重试、耗尽转死信队列
+- **订单号生成**：`S + yyyyMMddHHmmss + 8 位日序列`，日序列由 Redis `INCR` 生成
+- **订单查询**：单条订单查询（未落库时可返回 `QUEUED` 排队快照）与我的订单分页查询；只允许查看本人订单
+- **管理端对账统计**：返回 DB/Redis 库存、Redis 已购人数与各状态订单数
+- **订单表与初始化 SQL**：新增 `t_order`，初始化脚本支持重复执行
+- **测试与验收**：54 个测试（JUnit 5 + Mockito）+ Day 2 并发验收脚本（47 项检查）+ Day 1 冒烟回归
 
 ## 技术栈
 
 | 类别 | 选型 | 说明 |
 | --- | --- | --- |
 | 语言 / 运行时 | Java 17 | Spring Boot 3 的最低 LTS 基线 |
-| 框架 | Spring Boot 3.2.5 | Web、Validation、Actuator |
-| 持久层 | MyBatis-Plus 3.5.5 + MySQL 8.0+ | 分页插件；复杂 SQL 可落 XML |
-| 缓存 | Redis 6+（Compose 用 7.2） | StringRedisTemplate 直接操作 Key |
+| 框架 | Spring Boot 3.2.5 | Web、Validation、Actuator、AMQP |
+| 持久层 | MyBatis-Plus 3.5.5 + MySQL 8.0.16+ | 分页插件；发布 CAS、库存 CAS 使用显式 SQL |
+| 缓存 | Redis 6+（Compose 用 7.2） | StringRedisTemplate + Lua 脚本 |
+| 消息队列 | RabbitMQ 3.13（Compose） | Publisher Confirm、Return、DLX/DLQ、手动 ACK |
 | 认证 | 手写 JWT 拦截器 + jjwt 0.11.5 | 仅引入 spring-security-crypto 做 BCrypt |
 | 接口文档 | Knife4j 4.5.0（OpenAPI 3） | 访问 `/doc.html` |
 | 构建 | Maven Wrapper（Maven 3.9.11） | 无需预装 Maven |
 | 本地编排 | Docker Compose | MySQL 8.0、Redis 7.2、RabbitMQ 3.13 |
-| 测试 | JUnit 5 + Mockito；Python 3 冒烟脚本 | 冒烟脚本只用标准库 |
+| 测试 | JUnit 5 + Mockito；Python 3 验收脚本 | 脚本只使用标准库 |
 
-> Day 1 **不**依赖 RabbitMQ；Compose 中仍提供 RabbitMQ 容器，供 Day 3 异步下单使用。
+> Day 2 起秒杀链路依赖 RabbitMQ。启动应用前请确认 `seckill-rabbitmq` 为 `healthy`；应用健康检查会包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件。
 
 ## 架构速览
 
@@ -43,20 +60,30 @@ JWT 登录拦截器 ──▶ ADMIN 角色拦截器（仅 /api/v1/admin/**）
       │
       ▼
 Controller ──▶ Service ──▶ Mapper ──▶ MySQL
-                  │
-                  ├──▶ Redis：活动详情缓存、空值缓存、实时库存
-                  └──▶ Actuator：MySQL / Redis / Disk 健康检查
+   │              │
+   │              ├──▶ Redis：活动/空值缓存、实时库存、users Set、
+   │              │           幂等映射、QUEUED 快照、订单号序列、限流计数
+   │              │
+   │              └──▶ RabbitMQ：seckill.order.exchange
+   │                                │
+   │                                ▼
+   │                     OrderMessageConsumer（手动 ACK）
+   │                                │
+   │                                ▼
+   │                     OrderCreationService ──▶ MySQL：t_order + 库存 CAS
+   │
+   └──▶ Actuator：MySQL / Redis / RabbitMQ / Disk 健康检查
 ```
 
-设计目标与取舍见 [docs/architecture.md](docs/architecture.md)。
+完整的目标、流程、数据模型与一致性边界见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
 ### 环境要求
 
 - JDK 17+
-- Docker + Docker Compose v2（也可使用本机 MySQL 8.0.16+ 与 Redis 6+）
-- Python 3.8+（仅冒烟脚本需要；可选）
+- Docker + Docker Compose v2（也可使用本机 MySQL 8.0.16+、Redis 6+ 与 RabbitMQ）
+- Python 3.8+（仅验收脚本需要；可选）
 - 不需要预装 Maven，仓库自带 Maven Wrapper
 
 ### 1. 启动中间件（Docker Compose）
@@ -67,9 +94,11 @@ docker compose up -d
 docker compose ps             # 等待 mysql、redis、rabbitmq 变为 healthy
 ```
 
-首次初始化 MySQL 数据卷时会自动执行 [db/init.sql](db/init.sql)，创建 `seckill` 库、三张业务表和默认管理员。
+RabbitMQ 管理台：<http://localhost:15672>，默认账号 `seckill` / `seckill123`（仅用于本地开发）。
 
-如果数据卷已经存在但缺少表（例如重建过数据卷以外的情况），手动执行初始化脚本：
+首次初始化 MySQL 数据卷时会自动执行 [db/init.sql](db/init.sql)，创建 `seckill` 库、`t_user`、`t_activity`、`t_seckill_coupon`、`t_order` 四张业务表和默认管理员。
+
+如果数据卷已经存在但缺少表（例如从 Day 1 升级到 Day 2，需要补 `t_order` 或 `role` 列），手动执行初始化脚本：
 
 ```bash
 # Linux / macOS / Git Bash
@@ -79,9 +108,7 @@ docker compose exec -T mysql mysql -uroot -proot123 --default-character-set=utf8
 Get-Content .\db\init.sql -Raw | docker compose exec -T mysql mysql -uroot -proot123 --default-character-set=utf8mb4
 ```
 
-> 需要彻底重置本地数据时执行 `docker compose down -v && docker compose up -d`（会清空数据）。冒烟脚本会写入测试用户与活动，请只在本地开发库运行。
->
-> 本仓库已在 Docker Compose 环境实测：`seckill-mysql`、`seckill-redis`、`seckill-rabbitmq` 三个容器均为 `healthy`，应用使用默认连接参数启动成功，44 项冒烟检查全部通过。详细记录见 [docs/day1-report.md](docs/day1-report.md)。
+> 需要彻底重置本地数据时执行 `docker compose down -v && docker compose up -d`（会清空数据）。验收脚本会写入测试用户与活动，请只在本地开发库运行。
 
 ### 2. 启动应用
 
@@ -95,13 +122,14 @@ Windows PowerShell：
 .\mvnw.cmd spring-boot:run
 ```
 
-默认连接 `localhost:3306`（用户 `root`、密码 `root123`）和 `localhost:6379`，与 Compose 默认值一致。启动成功后：
+默认连接 `localhost:3306`（用户 `root`、密码 `root123`）、`localhost:6379` 和 RabbitMQ `localhost:5672`（`seckill` / `seckill123`），与 Compose 默认值一致。启动成功后：
 
 | 入口 | 地址 |
 | --- | --- |
 | Knife4j 接口文档 | http://localhost:8080/doc.html |
 | OpenAPI JSON | http://localhost:8080/v3/api-docs |
 | 健康检查 | http://localhost:8080/actuator/health |
+| RabbitMQ 管理台 | http://localhost:15672 |
 
 默认管理员（仅本地开发使用）：`admin` / `Admin@123456`。
 
@@ -119,28 +147,36 @@ Windows PowerShell：
    `idea64.exe` 的路径以本机实际安装位置为准。
 3. 首次打开时如果提示信任项目，选择信任。若 Maven 项目没有自动导入，在项目视图中右键 `pom.xml` → **Add as Maven Project**，等待右下角依赖下载完成。
 4. 配置 JDK 17：**File > Project Structure > Project**，SDK 选择 JDK 17（本机已有 `D:\Java\Java17`），Language level 选择 17；Maven 设置中保持使用项目自带的 Maven Wrapper（`Use Maven wrapper`）。
-5. 打开 `src/main/java/com/example/seckill/SeckillApplication.java`，点击 `main` 方法左侧的绿色运行按钮。默认配置会直接连接 Docker Compose 的 MySQL（`localhost:3306`）与 Redis（`localhost:6379`），不需要设置 `DB_URL` 等环境变量。
+5. 打开 `src/main/java/com/example/seckill/SeckillApplication.java`，点击 `main` 方法左侧的绿色运行按钮。默认配置会直接连接 Docker Compose 的 MySQL（`localhost:3306`）、Redis（`localhost:6379`）与 RabbitMQ（`localhost:5672`），不需要设置 `DB_URL` 等环境变量。
 6. 看到日志 `Started SeckillApplication` 后，访问 <http://localhost:8080/doc.html>。如果 Windows 控制台中文日志乱码，在运行配置的 VM options 中加入 `-Dfile.encoding=UTF-8`。
+7. 需要跑验收时，在项目根目录执行 `python scripts/day2-acceptance-test.py`（应用需已启动）。该脚本会写测试数据，详细参数见下文。
 
 > IDEA 生成的 `.idea/` 目录和 `*.iml` 文件已在 `.gitignore` 中忽略，不会进入 Git。运行前确认没有其他进程占用 8080 端口。
 
-### 4. 使用本机 MySQL / Redis（不用 Docker）
+### 4. 使用本机中间件（不用 Docker）
 
-先创建库表并启动 Redis：
+先创建库表并启动 MySQL、Redis、RabbitMQ：
 
 ```bash
 mysql -uroot -p < db/init.sql
 redis-server
+# 另开终端启动 RabbitMQ，并按需创建带权限的本地账号
+rabbitmq-server
 ```
 
 系统通过环境变量读取连接配置，`.env` 文件只供 Docker Compose 使用，Spring Boot **不会**自动加载它。可在终端显式设置：
 
 ```powershell
-$env:DB_URL = 'jdbc:mysql://127.0.0.1:3307/seckill?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true'
-$env:DB_USERNAME = 'seckill'
-$env:DB_PASSWORD = 'seckill123'
+$env:DB_URL = 'jdbc:mysql://127.0.0.1:3306/seckill?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true'
+$env:DB_USERNAME = 'root'
+$env:DB_PASSWORD = '<你的本机密码>'
 $env:REDIS_HOST = '127.0.0.1'
 $env:REDIS_PORT = '6379'
+$env:RABBITMQ_HOST = '127.0.0.1'
+$env:RABBITMQ_PORT = '5672'
+$env:RABBITMQ_USERNAME = 'seckill'
+$env:RABBITMQ_PASSWORD = 'seckill123'
+$env:RABBITMQ_VHOST = '/'
 .\mvnw.cmd spring-boot:run
 ```
 
@@ -151,10 +187,15 @@ $env:REDIS_PORT = '6379'
 | `DB_PASSWORD` | `root123` | 数据库密码 |
 | `REDIS_HOST` | `localhost` | Redis 地址 |
 | `REDIS_PORT` | `6379` | Redis 端口 |
+| `RABBITMQ_HOST` | `localhost` | RabbitMQ 地址 |
+| `RABBITMQ_PORT` | `5672` | AMQP 端口 |
+| `RABBITMQ_USERNAME` | `seckill` | 应用连接的 RabbitMQ 用户 |
+| `RABBITMQ_PASSWORD` | `seckill123` | 应用连接的 RabbitMQ 密码 |
+| `RABBITMQ_VHOST` | `/` | vhost |
 | `JWT_SECRET` | `change-me-seckill-dev-secret-key-2026-at-least-32-bytes` | HS256 签名密钥，**至少 32 字节**；生产环境必须覆盖 |
 | `JWT_EXPIRE` | `24h` | Token 有效期 |
 
-如果修改了 Compose 的 `MYSQL_ROOT_PASSWORD`，请同步设置应用的 `DB_PASSWORD`。
+> Compose 通过 `RABBITMQ_DEFAULT_USER` / `RABBITMQ_DEFAULT_PASS` 创建 RabbitMQ 初始账号，应用读取的是 `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD`。使用本机 RabbitMQ 时，请确认这两个账号一致；如果修改了 Compose 的 MySQL 密码，也请同步设置应用的 `DB_PASSWORD`。
 
 ## 接口速览
 
@@ -163,44 +204,71 @@ $env:REDIS_PORT = '6379'
 | POST | `/api/v1/auth/register` | 公开 | 用户注册，角色固定为 USER |
 | POST | `/api/v1/auth/login` | 公开 | 登录，返回 JWT |
 | GET | `/api/v1/auth/me` | 登录 | 当前用户信息 |
-| GET | `/api/v1/activities` | 公开 | 分页查询已发布/已结束活动 |
+| GET | `/api/v1/activities` | 公开 | 分页查询非草稿活动 |
 | GET | `/api/v1/activities/{id}` | 公开 | 活动详情（Redis 缓存 + 实时库存） |
 | POST | `/api/v1/admin/activities` | ADMIN | 创建活动与优惠券 |
 | POST | `/api/v1/admin/activities/{id}/publish` | ADMIN | 发布活动并预热 Redis 库存 |
+| POST | `/api/v1/seckill/{activityId}/orders` | 登录 | 提交抢购请求，Redis 预扣后异步落库，返回 `QUEUED` |
+| GET | `/api/v1/orders/{orderNo}` | 登录 | 查询本人订单；未落库且排队快照存在时返回 `QUEUED` |
+| GET | `/api/v1/users/me/orders` | 登录 | 分页查询本人已落库订单，不含 `QUEUED` |
+| GET | `/api/v1/admin/activities/{id}/stats` | ADMIN | 查看 DB/Redis 库存与订单统计，用于对账验收 |
 
 - 业务结果统一返回 HTTP 200，由响应体 `code` 判断成功与否（`0` 为成功）。
 - 受保护接口请求头：`Authorization: Bearer <token>`。
+- 抢购首次成功与重复提交均返回 `code=0`、`data.status=QUEUED`；重复提交返回同一订单号并带不同 `message`。抢购后请轮询订单查询接口等待落库。
 - 完整字段、校验规则、错误码与 curl 示例见 [docs/api.md](docs/api.md)。
 
-## Redis Key 设计（Day 1 生效部分）
+## Redis Key 设计
 
 | Key | 类型 | TTL | 用途 |
 | --- | --- | --- | --- |
 | `seckill:activity:{activityId}` | String（JSON） | 10 分钟 + 0~120 秒随机抖动 | 活动详情缓存 |
 | `seckill:null:activity:{activityId}` | String | 60 秒 | 不存在活动的空值缓存，防穿透 |
-| `seckill:stock:{activityId}` | String（整数） | 活动结束时间 - 当前时间 + 1 天，最少 60 秒 | 已发布活动的实时库存 |
+| `seckill:stock:{activityId}` | String（整数） | 活动结束时间 - 当前时间 + 1 天，最少 60 秒 | 实时库存；发布时预热，Lua 预扣与回滚 |
+| `seckill:users:{activityId}` | Set | 首次写入时设为库存 Key 的剩余 TTL，不续期 | 已购用户集合，一人一单 |
+| `seckill:order:{activityId}:{userId}` | String | 与库存 Key 相同 | 用户资格/订单映射，幂等重复请求返回同一订单号 |
+| `seckill:queued:{orderNo}` | String（userId） | 24 小时 | 抢购成功但订单尚未落库的排队快照，用于订单查询返回 `QUEUED` |
+| `seckill:compensate:{orderNo}` | String | 24 小时 | 回滚补偿幂等键，防止同一订单重复回补库存 |
+| `seckill:seq:order:{yyyyMMdd}` | String（整数） | 2 天 | 订单号日序列，`INCR` 生成 |
+| `seckill:limit:user:{userId}:{epochSecond}` | String（整数） | 约 2 秒 | 单用户自然秒固定窗口限流计数 |
 
-`seckill:users:{activityId}`、`seckill:order:{activityId}:{userId}`、`seckill:compensate:{orderNo}` 已在 `RedisKeys` 中预留，Day 2 起用于一人一单、幂等下单与库存回滚补偿。发布活动时会清理 `seckill:users:{id}`。
+- 所有 Key 统一通过 `RedisKeys` 生成。
+- 发布活动时会清理 `seckill:activity:{id}`、`seckill:null:activity:{id}` 和 `seckill:users:{id}`，再写入库存。
+- `seckill:order:{activityId}:{userId}` 是幂等与一人一单的第一层；数据库 `uk_user_activity` 是最终兜底。`seckill:queued:{orderNo}` 只服务于“已受理未落库”的查询体验，不参与最终一致性判断。
 
 ## 测试与验收
 
 ```bash
-# 单元测试（不依赖外部 MySQL / Redis）
+# 测试（不依赖外部 MySQL / Redis / RabbitMQ）
 ./mvnw test
 
-# 端到端冒烟（需要应用已启动，默认访问 localhost:8080 和 localhost:6379）
+# Day 1 端到端冒烟（需要应用已启动，默认访问 localhost:8080 和 localhost:6379）
 python scripts/day1-smoke-test.py
+
+# Day 2 端到端与并发验收（需要应用已启动，默认访问 localhost:8080、
+# MySQL 3306、Redis 6379，以及 RabbitMQ 管理 API http://localhost:15672）
+python scripts/day2-acceptance-test.py
 ```
 
-Windows 下将 `./mvnw` 替换为 `.\mvnw.cmd`。冒烟脚本参数：
+Windows 下将 `./mvnw` 替换为 `.\mvnw.cmd`。Day 2 脚本常用参数：
 
 ```bash
-python scripts/day1-smoke-test.py --help
+python scripts/day2-acceptance-test.py --help
+python scripts/day2-acceptance-test.py --users 200 --stock 100
+python scripts/day2-acceptance-test.py --skip-rabbit
 ```
 
-常用参数：`--base-url`、`--admin-username`、`--admin-password`、`--redis-host`、`--redis-port`、`--skip-redis`、`--skip-health`。脚本会用随机用户名注册并创建一个活动，不做数据清理。
+`--base-url`、`--admin-username`、`--admin-password`、`--users`（默认 200）、`--stock`（默认 100）、`--worker-threads`（默认 16）、`--rabbit-management-url`（默认 `http://127.0.0.1:15672`）、`--rabbit-user`、`--rabbit-password`、`--skip-rabbit`。`--users` 必须大于等于 `--stock`；脚本会写入测试用户和活动，且不做数据清理。
 
-本次交付先后在 Windows + 本机 MySQL 9.2 + Redis 5.0.14.1，以及 Windows + Docker Compose（MySQL 8.0.46 + Redis 7.2-alpine + RabbitMQ 3.13-management-alpine）上完成了真实启动、单元测试与全流程冒烟验收；Docker 环境下三个容器均为 `healthy`、应用使用默认配置启动、44 项冒烟检查全部通过。过程、证据与已知限制记录在 [docs/day1-report.md](docs/day1-report.md)。
+当前验证结果：
+
+- **测试**：`54` 个 JUnit 测试全部通过（JWT/认证/健康检查 + 秒杀服务、订单创建、订单查询、消费者、订单号、限流器、统计服务）。
+- **Day 2 验收**：`47/47` 项检查通过。默认场景 200 并发用户抢 100 库存，耗时约 0.52 秒，成功 100、售罄 100；100 个订单号与用户均唯一，数据库 `available_stock=0`，无负库存。
+- **Day 1 回归**：`44/44` 项冒烟检查通过。
+- **环境**：Windows + Docker Compose，MySQL 8.0.46、Redis 7.2-alpine、RabbitMQ 3.13-management-alpine，三个容器均为 `healthy`；应用使用默认连接参数启动，健康检查所有组件为 `UP`。
+- 详细证据、RabbitMQ 拓扑检查、复现命令与已知限制见 [docs/day2-report.md](docs/day2-report.md)；Day 1 历史记录见 [docs/day1-report.md](docs/day1-report.md)。
+
+> 说明：`day1-smoke-test.py` 与 `day2-acceptance-test.py` 是验收脚本，不是持续压测工具；Day 2 脚本的 200 并发场景用于验证/演练并发一致性，不能替代长期压测与容量评估。
 
 ## 项目结构
 
@@ -211,49 +279,59 @@ seckill/
 ├── pom.xml                   # Maven 工程
 ├── mvnw / mvnw.cmd / .mvn/   # Maven Wrapper
 ├── scripts/
-│   └── day1-smoke-test.py    # Day 1 端到端验收脚本
+│   ├── day1-smoke-test.py    # Day 1 端到端冒烟脚本
+│   └── day2-acceptance-test.py # Day 2 功能 + 并发 + RabbitMQ 验收脚本
 ├── src/main/java/com/example/seckill/
 │   ├── SeckillApplication.java
-│   ├── common/               # Result、ErrorCode、BizException、全局异常处理
-│   ├── config/               # Web、MyBatis-Plus、Jackson、OpenAPI、健康检查
-│   ├── controller/           # 认证、活动查询、管理端活动接口
+│   ├── common/               # Result、ErrorCode、OrderStatus、BizException、全局异常处理
+│   ├── config/               # Web、MyBatis-Plus、Jackson、OpenAPI、RedisConfig、订单/限流配置、健康检查
+│   ├── controller/           # 认证、活动、秒杀、订单、管理端活动与统计接口
 │   ├── dto/                  # 请求对象与参数校验
-│   ├── entity/               # t_user / t_activity / t_seckill_coupon
-│   ├── mapper/               # MyBatis-Plus Mapper（含发布 CAS SQL）
+│   ├── entity/               # User / Activity / SeckillCoupon / Order
+│   ├── mapper/               # MyBatis-Plus Mapper（发布 CAS、库存 CAS、订单查询）
+│   ├── mq/                   # RabbitMQ 拓扑、消息、生产者、消费者
 │   ├── security/             # JWT 工具、上下文、拦截器
-│   ├── service/              # 认证、活动查询、管理端活动写服务
+│   ├── service/              # 认证、活动、Lua 秒杀、限流、订单号、订单创建/查询、统计
 │   ├── util/                 # Redis Key 统一定义
 │   └── vo/                   # 响应对象
-├── src/test/java/            # JWT、认证、Redis 健康检查单元测试
-├── src/main/resources/application.yml
+├── src/main/resources/
+│   ├── application.yml
+│   └── lua/                  # seckill.lua、rollback.lua、rate_limit.lua
+├── src/test/java/            # JUnit 5 + Mockito 测试（54 个）
 └── docs/
     ├── api.md                # 接口文档
     ├── architecture.md       # 架构与设计说明
-    └── day1-report.md        # Day 1 验收报告
+    ├── day1-report.md        # Day 1 验收报告（历史）
+    └── day2-report.md        # Day 2 验收报告
 ```
 
 ## 关键设计取舍
 
-- **单体分层，不拆微服务**：Day 1 只有活动与认证两个业务域，拆分会增加运维和调试成本；模块边界按 `controller / service / mapper` 与业务域划分，后续可独立拆出秒杀链路。面试时能讲清“何时拆、按什么边界拆”比堆组件更有价值。
+- **单体分层，不拆微服务**：秒杀、订单、活动都在一个进程内，通过 `controller / service / mapper` 与业务域划分模块；一个进程内事务边界清晰、本地调试成本低。当前数据量下拆微服务带来的是分布式事务、链路追踪与联调成本，而不是业务收益；未来可沿“活动、秒杀、订单”拆分，但需要先补上消息可靠性、对账与链路追踪。
 - **JWT 校验不用 Spring Security 全家桶**：拦截器显式列出公开路径与管理端 `/api/v1/admin/**`，调试成本低；只使用 `spring-security-crypto` 的 `BCryptPasswordEncoder`。
 - **详情缓存 Cache Aside + 空值缓存 + 随机 TTL**：缓存不存在时回源数据库并短 TTL 缓存空值；TTL 加随机抖动；Redis 异常时降级查库，读链路不因缓存故障整体不可用。
-- **库存以 Redis 为准，但数据库有约束兜底**：详情页显示 Redis 中的实时库存；`t_seckill_coupon` 通过 `CHECK (available_stock >= 0 ...)` 防止负数；Day 2 的抢购链路再把 Lua 预扣与数据库 CAS 扣减接上。
+- **库存三层防线**：Redis+Lua 做高并发预扣，数据库 CAS 扣减与 `CHECK` 约束兜底，`uk_user_activity` 唯一索引保证一人一单最终一致。竞态路径是 Redis 先扣、异步落库，因此系统正常时看到的 `QUEUED` 不是订单已创建，而是请求已受理。
+- **写订单异步化**：抢购接口只做限流、时间校验、Lua 预扣与消息发送，不在 HTTP 线程里直接写订单库；RabbitMQ 消费者在消费线程中异步完成库存 CAS 与订单插入。这样能削峰，但必须同时处理确认超时、消费失败、重复消费与死信。
 - **发布不是 DB 与 Redis 的原子事务**：先把状态 CAS 从草稿改为已发布并提交，再预热 Redis；Redis 异常时补偿回滚状态。极端进程崩溃窗口、补偿失败会留下需要人工核对的状态，日志中已明确标记；更可靠的本地消息表/对账方案放在后续迭代。这一取舍会在 [docs/architecture.md](docs/architecture.md) 中展开。
+- **限流简单可解释**：单用户按自然秒固定窗口，Lua 原子执行；它防止单个用户刷接口，但不做全局限流、IP 限流或活动总 QPS 控制，秒边界附近可能产生约两倍瞬时突发。
 
 ## 已知限制
 
-- Day 1 尚未实现秒杀下单、支付、关单、订单查询；RabbitMQ 容器已提供但代码未接入。
-- 活动状态 2（已结束）尚无定时任务自动迁移，目前只体现为枚举和发布校验。
-- 无退出登录、Token 刷新/吊销机制；JWT 在有效期内有效。
-- 管理端仅有创建与发布，无活动编辑、下架、库存调整接口。
-- 活动详情缓存与数据库之间是最终一致，详情读取的实时库存依赖 Redis；Redis 不可用时展示数据库快照。
-- 冒烟脚本不是压测工具，不能代表并发能力；压测与一致性核对在后续 Day 6 进行。
+- 支付、超时关单、库存回补尚未实现；当前落库订单状态只有 `PENDING(0)`，`PAID/CLOSED` 为后续状态流转预留。订单列表不包含仍在排队的 `QUEUED` 订单。
+- 发送确认超时存在经典的不确定窗口：客户端认为发送失败并回滚 Redis，但 Broker 实际可能已收消息；当前依靠消费幂等、订单唯一索引与库存 CAS 防止重复订单/超卖，但不保证 Redis 库存与订单数量绝对一致，后续需要本地消息表/Outbox 与对账修复。
+- 消费者遇到系统异常会本地重试，耗尽后进入 DLQ，且不自动回滚 Redis 预扣（数据库事务状态不确定）；此时需运维/后续任务处理死信并核对。没有死信自动重放与告警。
+- 活动状态 2（已结束）尚无定时任务自动迁移，目前只体现为枚举、发布校验与抢购时的时间/状态判断。
+- 无退出登录、Token 刷新/吊销机制；JWT 在有效期内有效。无 CORS 配置；Knife4j 与 Actuator 默认无认证，仅适合本地/内网开发环境。
+- 管理端仅有创建、发布与统计，无活动编辑、下架、库存调整接口。
+- 活动详情缓存与数据库之间是最终一致；Redis 不可用时详情展示数据库库存快照，但抢购与限流会 fail-closed 返回 5000，不降级到数据库抢购。若 Redis 数据丢失，`users`/`order` 幂等键也可能丢失，最终仍由数据库唯一索引与库存 CAS 兜底。
+- 限流为单用户固定窗口，不是全局/活动级限流；没有支付、关单、缓存对账的完整状态机。
+- 日志级别默认 `com.example.seckill: debug`，本地联调 SQL 日志较多；长期运行时建议调整为 `info`。
+- 验收脚本不是持续压测工具，Day 2 并发场景只验证一次性并发一致性，不测长时间稳定性与容量拐点；尚未接入 Prometheus 指标与链路追踪。
 
-## 后续路线
+## 后续迭代
 
-- **Day 2**：Redis + Lua 原子库存预扣、一人一单、幂等下单映射、数据库 CAS 兜底。
-- **Day 3**：RabbitMQ 异步创建订单、消息幂等与重试/死信。
-- **Day 4**：订单查询、模拟支付、超时关单（TTL + DLX）与库存回补。
-- **Day 5**：活动结束对账、缓存与库存一致性校验。
-- **Day 6**：压测脚本、指标采集、性能与一致性报告。
-- **Day 7**：部署说明、项目复盘、简历描述与面试追问演练。
+- **可靠性增强**：本地消息表/Outbox、事务消息或定时对账；DLQ 重放与告警；发送确认超时的核账任务。
+- **支付与关单**：模拟支付、订单状态机、TTL + DLX 延迟关单、超时库存回补与幂等处理。
+- **结束与对账**：活动结束定时任务、Redis/数据库库存与订单对账、异常修复脚本。
+- **观测与压测**：Prometheus 指标、P95/P99、持续压测与瓶颈分析（连接池、Lua、日志、消费者并发）。
+- **交付与面试准备**：部署说明、项目复盘、简历描述与追问演练。

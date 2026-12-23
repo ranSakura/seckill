@@ -5,6 +5,8 @@
 - 范围：`seckill-system-plan.md` 的 Day 1
 - 结论：**Day 1 的代码、文档、本地 Git 仓库和端到端验收已完成。** 已在 Docker Compose 环境（MySQL 8.0、Redis 7.2、RabbitMQ 3.13）完成真实启动与全流程验收；此前在本机独立 MySQL/Redis 上的验收记录保留，作为第二种环境验证。
 
+> **历史说明（2026-12-24 更新）**：本报告记录 Day 1 完成时的验收结果，保留当时的测试数量和提交状态（17 个单元测试、3 个测试类、7 个提交）。Day 2 的接口、行为、最新验证结果与提交记录见 [day2-report.md](day2-report.md) 和 [architecture.md](architecture.md)。
+
 ## 1. 验收结果总览
 
 | 验收项 | 状态 | 证据 |
@@ -99,7 +101,7 @@ python scripts\day1-smoke-test.py
 3. 管理员登录；普通用户访问管理接口返回 4030。
 4. 活动参数校验（非法库存）；管理员创建活动，默认 DRAFT，可用库存等于总库存。
 5. 草稿活动详情返回 4040，并写入空值缓存。
-6. 发布活动：状态变更、`seckill:stock:{id}` 预热、TTL 设置、空值缓存清理、`seckill:activity:users:{id}` 初始化为空集合。
+6. 发布活动：状态变更、`seckill:stock:{id}` 预热、TTL 设置、空值缓存清理、`seckill:users:{id}` 初始化为空集合。
 7. 发布后详情可读、实时库存来自 Redis、首次详情读取后缓存预热、列表包含新活动。
 8. 重复发布返回 4090；无 token 发布返回 4010。
 
@@ -131,7 +133,7 @@ docker compose ps
 
 - MySQL 版本 `8.0.46`，`seckill` 库存在，初始化后管理员种子为 1 行；`rabbitmq-diagnostics ping` 返回 `Ping succeeded`。
 - 冒烟脚本运行后，Docker MySQL 中 `t_user` 为 2 行（管理员 + 冒烟测试用户），`t_activity` 为 1 行且活动 `id=1`、`status=1`（已发布）。
-- Docker Redis 中存在 `seckill:activity:1` 与 `seckill:stock:1`；查询时 `TTL seckill:stock:1` 为 93584 秒，`SCARD seckill:activity:users:1` 为 0（新发布活动的一人一单集合为空）。
+- Docker Redis 中存在 `seckill:activity:1` 与 `seckill:stock:1`；查询时 `TTL seckill:stock:1` 为 93584 秒，`SCARD seckill:users:1` 为 0（新发布活动的一人一单集合为空）。
 - `GET /actuator/health` 返回 `UP`，组件为 `db`、`diskSpace`、`ping`、`redis`；`/v3/api-docs`、`/doc.html`、`/swagger-ui.html` 均返回 HTTP 200（`/swagger-ui.html` 跟随重定向）。
 - 本次验收使用打包后的 jar 启动应用，应用进程不在 Docker 中；Day 1 的 RabbitMQ 仅验证了容器健康与连通性，业务代码尚未接入。
 
