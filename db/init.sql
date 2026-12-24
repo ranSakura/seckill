@@ -1,6 +1,6 @@
--- Seckill System - Day 1–Day 2 初始化脚本
+-- Seckill System - Day 1–Day 3 初始化脚本
 -- 适用：MySQL 8.0+（CHECK 约束需要 8.0.16+；本脚本可重复执行，且不会删除已有数据）
--- 表：用户、活动、优惠券、订单；Day 2 新增 t_order。
+-- 表：用户、活动、优惠券、订单、用户券；Day 3 新增 t_user_coupon。
 -- 默认管理员账号：admin / Admin@123456（仅用于本地开发，请勿用于生产）
 
 SET NAMES utf8mb4;
@@ -70,9 +70,9 @@ CREATE TABLE IF NOT EXISTS t_order
     coupon_id   BIGINT         NOT NULL COMMENT '优惠券ID',
     amount      DECIMAL(10, 2) NOT NULL COMMENT '抢购价快照（元）',
     status      TINYINT        NOT NULL DEFAULT 0 COMMENT '0 待支付，1 已支付，2 已关闭',
-    expire_at   DATETIME       NOT NULL COMMENT '支付截止时间',
-    paid_at     DATETIME       DEFAULT NULL COMMENT '支付时间',
-    closed_at   DATETIME       DEFAULT NULL COMMENT '关闭时间',
+    expire_at   DATETIME(6)    NOT NULL COMMENT '支付截止时间',
+    paid_at     DATETIME(6)    DEFAULT NULL COMMENT '支付时间',
+    closed_at   DATETIME(6)    DEFAULT NULL COMMENT '关闭时间',
     created_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
@@ -83,6 +83,31 @@ CREATE TABLE IF NOT EXISTS t_order
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci COMMENT = '秒杀订单表（一人一活动的最终兜底约束）';
+
+-- 兼容更早版本初始化的数据库：订单超时时间必须保留微秒精度。
+-- 否则 Java 的 LocalDateTime 会被 DATETIME 四舍五入到秒，延迟关单消息可能
+-- 在 expire_at 之前几毫秒到达，CAS 关单失败后消息被 ACK，只能等兜底任务补关。
+ALTER TABLE t_order
+    MODIFY COLUMN expire_at DATETIME(6) NOT NULL COMMENT '支付截止时间',
+    MODIFY COLUMN paid_at DATETIME(6) DEFAULT NULL COMMENT '支付时间',
+    MODIFY COLUMN closed_at DATETIME(6) DEFAULT NULL COMMENT '关闭时间';
+
+CREATE TABLE IF NOT EXISTS t_user_coupon
+(
+    id          BIGINT         NOT NULL AUTO_INCREMENT COMMENT '用户券ID',
+    user_id     BIGINT         NOT NULL COMMENT '用户ID',
+    coupon_id   BIGINT         NOT NULL COMMENT '优惠券ID',
+    order_no    VARCHAR(32)    NOT NULL COMMENT '来源订单号',
+    face_value  DECIMAL(10, 2) NOT NULL COMMENT '发放时的面额快照（元）',
+    status      TINYINT        NOT NULL DEFAULT 0 COMMENT '0 未使用，1 已使用，2 已过期',
+    received_at DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发放时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_order_no (order_no),
+    KEY idx_user (user_id),
+    KEY idx_user_received (user_id, received_at)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci COMMENT = '用户优惠券表（支付成功发放，一单一券）';
 
 -- 种子管理员：admin / Admin@123456
 -- INSERT IGNORE：重复执行不会覆盖已经修改过的管理员密码。

@@ -25,4 +25,10 @@ public class OrderProperties {
 
     /** 本地重试退避基数，第 n 次重试等待 base * n 毫秒。 */
     private Duration consumerRetryBackoff = Duration.ofMillis(200);
+
+    /** 兜底扫描时，在订单到期后额外等待的宽限时间。 */
+    private Duration closeScanGrace = Duration.ofSeconds(5);
+
+    /** 兜底扫描单批最多处理的过期订单数。 */
+    private int closeScanBatchSize = 100;
 }

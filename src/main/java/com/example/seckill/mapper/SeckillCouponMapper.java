@@ -18,4 +18,13 @@ public interface SeckillCouponMapper extends BaseMapper<SeckillCoupon> {
     @Update("UPDATE t_seckill_coupon SET available_stock = available_stock - 1 " +
             "WHERE id = #{couponId} AND activity_id = #{activityId} AND available_stock >= 1")
     int decreaseStock(@Param("couponId") Long couponId, @Param("activityId") Long activityId);
+
+    /**
+     * 关单时数据库库存 CAS 回补，上限为 total_stock，避免异常重复回补超过总库存。
+     *
+     * @return 受影响行数，1 表示回补成功，0 表示库存已满或券不存在
+     */
+    @Update("UPDATE t_seckill_coupon SET available_stock = available_stock + 1 " +
+            "WHERE id = #{couponId} AND activity_id = #{activityId} AND available_stock < total_stock")
+    int increaseStock(@Param("couponId") Long couponId, @Param("activityId") Long activityId);
 }

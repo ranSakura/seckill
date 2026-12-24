@@ -17,7 +17,7 @@ import java.nio.charset.StandardCharsets;
  * Redis 序列化与 Lua 脚本 Bean 配置。
  *
  * <p>脚本在启动时从 classpath 读取并缓存为单例，业务侧通过 {@code RedisLuaScripts} 执行。
- * 三个脚本的返回类型都是 Long，避免客户端序列化产生意外类型。</p>
+ * 各脚本的返回类型都是 Long，避免客户端序列化产生意外类型。</p>
  */
 @Configuration
 public class RedisConfig {
@@ -52,6 +52,11 @@ public class RedisConfig {
     @Bean
     public DefaultRedisScript<Long> rateLimitScript() {
         return loadScript("lua/rate_limit.lua");
+    }
+
+    @Bean
+    public DefaultRedisScript<Long> restoreStockScript() {
+        return loadScript("lua/restore_stock.lua");
     }
 
     private DefaultRedisScript<Long> loadScript(String path) {

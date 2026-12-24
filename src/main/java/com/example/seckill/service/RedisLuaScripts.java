@@ -18,15 +18,18 @@ public class RedisLuaScripts {
     private final DefaultRedisScript<Long> seckillScript;
     private final DefaultRedisScript<Long> rollbackScript;
     private final DefaultRedisScript<Long> rateLimitScript;
+    private final DefaultRedisScript<Long> restoreStockScript;
 
     public RedisLuaScripts(StringRedisTemplate redisTemplate,
                            @Qualifier("seckillScript") DefaultRedisScript<Long> seckillScript,
                            @Qualifier("rollbackScript") DefaultRedisScript<Long> rollbackScript,
-                           @Qualifier("rateLimitScript") DefaultRedisScript<Long> rateLimitScript) {
+                           @Qualifier("rateLimitScript") DefaultRedisScript<Long> rateLimitScript,
+                           @Qualifier("restoreStockScript") DefaultRedisScript<Long> restoreStockScript) {
         this.redisTemplate = redisTemplate;
         this.seckillScript = seckillScript;
         this.rollbackScript = rollbackScript;
         this.rateLimitScript = rateLimitScript;
+        this.restoreStockScript = restoreStockScript;
     }
 
     /**
@@ -74,6 +77,20 @@ public class RedisLuaScripts {
                 List.of(RedisKeys.rateLimitKey(userId, windowEpochSecond)),
                 String.valueOf(limit),
                 String.valueOf(ttlSeconds));
+        return result == null ? -1L : result;
+    }
+
+    /**
+     * 关单后回补 Redis 库存，幂等标记复用 seckill:compensate:{orderNo}。
+     * 只 INCR 库存键，不恢复 users 资格、不删除 userId→orderNo 映射。
+     *
+     * @return 1 本次成功回补；0 幂等标记已存在（此前已处理）；2 幂等标记已写入但库存键不存在；-1 Redis 未返回结果
+     */
+    public long executeRestoreStock(Long activityId, String orderNo) {
+        Long result = redisTemplate.execute(restoreStockScript,
+                List.of(
+                        RedisKeys.stockKey(activityId),
+                        RedisKeys.compensateKey(orderNo)));
         return result == null ? -1L : result;
     }
 }

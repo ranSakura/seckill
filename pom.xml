@@ -13,9 +13,9 @@
 
     <groupId>com.example</groupId>
     <artifactId>seckill-system</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
     <name>seckill-system</name>
-    <description>Spring Boot 秒杀系统 - Day 2 Redis 预扣与 RabbitMQ 异步下单</description>
+    <description>Spring Boot 秒杀系统 - Day 3 超时关单、支付与补偿</description>
 
     <properties>
         <java.version>17</java.version>

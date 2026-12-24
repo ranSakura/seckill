@@ -87,7 +87,7 @@ public class OrderQueryService {
         return PageResult.of(records, pageResult.getTotal(), page, size);
     }
 
-    private OrderVO toVO(Order order) {
+    public OrderVO toVO(Order order) {
         return OrderVO.builder()
                 .orderNo(order.getOrderNo())
                 .status(OrderStatus.nameOf(order.getStatus()))

@@ -6,9 +6,11 @@ import com.example.seckill.config.OrderProperties;
 import com.example.seckill.entity.Order;
 import com.example.seckill.mapper.OrderMapper;
 import com.example.seckill.mapper.SeckillCouponMapper;
+import com.example.seckill.mq.OrderCreatedEvent;
 import com.example.seckill.mq.OrderMessage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,6 +27,7 @@ public class OrderCreationService {
     private final OrderMapper orderMapper;
     private final SeckillCouponMapper seckillCouponMapper;
     private final OrderProperties orderProperties;
+    private final ApplicationEventPublisher eventPublisher;
 
     /**
      * 幂等创建订单。按 orderNo 命中已存在订单时直接返回，供重复投递的消费消息复用。
@@ -57,6 +60,9 @@ public class OrderCreationService {
         if (inserted != 1) {
             throw new IllegalStateException("插入订单失败: orderNo=" + message.getOrderNo());
         }
+        // 事务提交后由 OrderCloseAfterCommitListener 发送延迟关单消息；
+        // 发送失败不影响订单创建，兜底扫描任务会补齐关单。
+        eventPublisher.publishEvent(new OrderCreatedEvent(message.getOrderNo(), order.getExpireAt()));
         log.info("订单创建成功: orderNo={}, userId={}, activityId={}",
                 message.getOrderNo(), message.getUserId(), message.getActivityId());
     }

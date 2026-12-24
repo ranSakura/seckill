@@ -3,11 +3,13 @@ package com.example.seckill;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * 秒杀系统启动类。
  */
 @SpringBootApplication
+@EnableScheduling
 @MapperScan("com.example.seckill.mapper")
 public class SeckillApplication {
 

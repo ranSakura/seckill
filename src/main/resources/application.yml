@@ -88,8 +88,8 @@ management:
 info:
   app:
     name: seckill-system
-    version: 0.2.0
-    stage: day2
+    version: 0.3.0
+    stage: day3
 
 seckill:
   jwt:
@@ -102,13 +102,21 @@ seckill:
     activity-null-ttl: 60s
     jitter-seconds: 120
   order:
-    # 订单待支付截止时间（Day 4 超时关单会使用）
-    pay-timeout: 30m
+    # 订单待支付截止时间，也是延迟关单队列的 x-message-ttl。
+    # 演示默认 30s 便于观察超时关单；生产可通过 ORDER_PAY_TIMEOUT=30m 覆盖。
+    # 修改该值后需删除旧队列 seckill.order.delay.queue 并重启，否则 RabbitMQ 会因队列参数不一致拒绝声明。
+    pay-timeout: ${ORDER_PAY_TIMEOUT:30s}
     # 等待 RabbitMQ publisher confirm 的最大时间
     publish-timeout: 5s
     # 消费系统异常时本地重试次数与退避基数
     consumer-max-attempts: 3
     consumer-retry-backoff: 200ms
+    # 兜底扫描任务间隔（毫秒）：避免延迟消息丢失导致订单永不关闭
+    close-scan-interval-ms: 15000
+    # 到期后额外等待的宽限时间，留给延迟消息先处理
+    close-scan-grace: 5s
+    # 兜底扫描单批最多处理多少笔过期订单
+    close-scan-batch-size: 100
   limiter:
     # 单用户每自然秒最多发起的抢购请求数（固定窗口，Lua 原子实现）
     user-per-second: 5

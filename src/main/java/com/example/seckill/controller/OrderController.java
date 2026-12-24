@@ -3,6 +3,7 @@ package com.example.seckill.controller;
 import com.example.seckill.common.PageResult;
 import com.example.seckill.common.Result;
 import com.example.seckill.security.UserContext;
+import com.example.seckill.service.OrderPaymentService;
 import com.example.seckill.service.OrderQueryService;
 import com.example.seckill.vo.OrderVO;
 import io.swagger.v3.oas.annotations.Operation;
@@ -11,20 +12,22 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 订单查询接口：仅允许登录用户查询自己的订单。
+ * 订单接口：查询、我的订单与模拟支付，仅允许登录用户操作自己的订单。
  */
 @RestController
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
-@Tag(name = "订单查询", description = "单条订单与我的订单分页查询（需要登录）")
+@Tag(name = "订单", description = "订单查询、我的订单与模拟支付（需要登录）")
 public class OrderController {
 
     private final OrderQueryService orderQueryService;
+    private final OrderPaymentService orderPaymentService;
 
     @GetMapping("/orders/{orderNo}")
     @Operation(summary = "查询订单详情",
@@ -44,5 +47,17 @@ public class OrderController {
             @Parameter(description = "每页条数，1-50") @RequestParam(defaultValue = "10") int size) {
         Long userId = UserContext.require().userId();
         return Result.success(orderQueryService.listMyOrders(userId, page, size));
+    }
+
+    @PostMapping("/orders/{orderNo}/pay")
+    @Operation(summary = "模拟支付",
+            description = "仅本人、待支付且未超过支付截止时间的订单可支付；支付成功发一张用户券。" +
+                    "对已支付订单重复调用幂等返回成功且不重复发券；已关闭或已过期返回 6004。")
+    public Result<OrderVO> pay(
+            @Parameter(description = "订单号") @PathVariable String orderNo) {
+        Long userId = UserContext.require().userId();
+        OrderPaymentService.PaymentResult result = orderPaymentService.payOrder(orderNo, userId);
+        String message = result.alreadyPaid() ? "订单已支付，无需重复支付" : "支付成功，优惠券已发放";
+        return Result.success(message, orderQueryService.toVO(result.order()));
     }
 }
