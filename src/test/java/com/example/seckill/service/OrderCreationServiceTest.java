@@ -6,6 +6,7 @@ import com.example.seckill.config.OrderProperties;
 import com.example.seckill.entity.Order;
 import com.example.seckill.mapper.OrderMapper;
 import com.example.seckill.mapper.SeckillCouponMapper;
+import com.example.seckill.mq.OrderCreatedEvent;
 import com.example.seckill.mq.OrderMessage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -34,6 +36,8 @@ class OrderCreationServiceTest {
     private OrderMapper orderMapper;
     @Mock
     private SeckillCouponMapper seckillCouponMapper;
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
 
     private OrderCreationService orderCreationService;
 
@@ -41,7 +45,7 @@ class OrderCreationServiceTest {
     void setUp() {
         OrderProperties properties = new OrderProperties();
         properties.setPayTimeout(Duration.ofMinutes(30));
-        orderCreationService = new OrderCreationService(orderMapper, seckillCouponMapper, properties);
+        orderCreationService = new OrderCreationService(orderMapper, seckillCouponMapper, properties, eventPublisher);
     }
 
     @Test
@@ -64,6 +68,11 @@ class OrderCreationServiceTest {
         assertEquals(0, saved.getStatus());
         assertTrue(saved.getExpireAt().isAfter(before));
         assertTrue(saved.getExpireAt().isBefore(LocalDateTime.now().plusMinutes(31)));
+
+        ArgumentCaptor<OrderCreatedEvent> eventCaptor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        assertEquals("S1", eventCaptor.getValue().orderNo());
+        assertEquals(saved.getExpireAt(), eventCaptor.getValue().expireAt());
     }
 
     @Test
@@ -74,6 +83,7 @@ class OrderCreationServiceTest {
 
         verify(seckillCouponMapper, never()).decreaseStock(anyLong(), anyLong());
         verify(orderMapper, never()).insert(any(Order.class));
+        verify(eventPublisher, never()).publishEvent(any(Object.class));
     }
 
     @Test
@@ -86,6 +96,7 @@ class OrderCreationServiceTest {
 
         assertEquals(ErrorCode.STOCK_EMPTY, exception.getErrorCode());
         verify(orderMapper, never()).insert(any(Order.class));
+        verify(eventPublisher, never()).publishEvent(any(Object.class));
     }
 
     private OrderMessage message() {
