@@ -1,4 +1,4 @@
-# 接口文档（Day 1–Day 2）
+# 接口文档（Day 1–Day 3）
 
 Base URL：`http://localhost:8080`
 
@@ -38,7 +38,7 @@ Base URL：`http://localhost:8080`
 | --- | --- | --- |
 | 公开 | `POST /api/v1/auth/register`、`POST /api/v1/auth/login` | 注册、登录 |
 | 公开 | `GET /api/v1/activities`、`GET /api/v1/activities/{id}` | 活动列表、详情 |
-| 需要登录 | 其他 `/api/v1/**` | 当前包括 `GET /api/v1/auth/me`、抢购下单、订单查询、我的订单 |
+| 需要登录 | 其他 `/api/v1/**` | 当前包括 `GET /api/v1/auth/me`、抢购下单、订单查询、我的订单、模拟支付、我的优惠券 |
 | 需要 ADMIN | `/api/v1/admin/**` | 当前包括活动创建、发布、活动库存与订单统计 |
 
 无 Token / Token 无效返回 `4010`；普通用户访问管理端返回 `4030`。公开接口即使携带无效的 `Authorization` 头也不会被拦截器拒绝。
@@ -342,9 +342,9 @@ curl http://localhost:8080/api/v1/auth/me \
 
 > 一致性说明：数据库与 Redis 之间没有分布式事务。上面的补偿能覆盖大部分普通异常，但进程崩溃、Redis 响应丢失或补偿本身失败时，可能出现“活动已发布但库存未预热/已被预热的库存与状态不一致”。日志会标记需要人工检查；后续迭代考虑本地消息表、重试任务或对账修复。详细分析见 [architecture.md](architecture.md)。
 
-## 5. 秒杀与订单（Day 2）
+## 5. 秒杀、订单与支付（Day 2–Day 3）
 
-> 秒杀下单是异步流程：`POST /api/v1/seckill/{activityId}/orders` 返回的 `QUEUED` 仅表示 Redis 预扣成功、消息已发出，此时订单尚未写入数据库。后台消费者完成库存 CAS 与订单插入后，单条订单查询会返回 `PENDING`。当前版本没有支付、关单接口，因此落库订单只会处于 `PENDING`；`PAID` / `CLOSED` 是后续状态流转预留。
+> 秒杀下单是异步流程：`POST /api/v1/seckill/{activityId}/orders` 返回的 `QUEUED` 仅表示 Redis 预扣成功、消息已发出，此时订单尚未写入数据库。后台消费者完成库存 CAS 与订单插入后，单条订单查询会返回 `PENDING`。订单落库后，支付接口可将其从 `PENDING` 转为 `PAID`，超时关单可将其转为 `CLOSED`；状态取值见 5.2 节。
 
 ### 5.1 提交抢购订单
 
@@ -464,8 +464,8 @@ curl http://localhost:8080/api/v1/auth/me \
 | --- | --- | --- |
 | `QUEUED` | 排队中 | Redis 排队快照存在，订单尚未落库 |
 | `PENDING` | 待支付 | 已落库，数据库 `t_order.status = 0` |
-| `PAID` | 已支付 | 后续支付接口实现后出现（`status = 1`） |
-| `CLOSED` | 已关闭 | 后续关单接口实现后出现（`status = 2`） |
+| `PAID` | 已支付 | 支付成功后的状态（`status = 1`） |
+| `CLOSED` | 已关闭 | 超时关单后的状态（`status = 2`） |
 
 ### 5.3 查询我的订单
 
@@ -512,7 +512,7 @@ curl http://localhost:8080/api/v1/auth/me \
 
 `GET /api/v1/admin/activities/{id}/stats` · 需要 ADMIN
 
-返回活动总库存、数据库剩余库存、Redis 库存与已购用户数，以及各状态订单数量；用于 Day 2 对账验收和调试。
+返回活动总库存、数据库剩余库存、Redis 库存与已购用户数，以及各状态订单数量；用于 Day 2–Day 3 对账验收和调试。
 
 ```json
 {
@@ -562,10 +562,67 @@ RabbitMQ 拓扑：
 | --- | --- | --- |
 | Direct Exchange | `seckill.order.exchange` | 业务交换机 |
 | Queue | `seckill.order.queue` | 订单队列，routing key `seckill.order.create`，绑定业务交换机 |
+| Direct Exchange | `seckill.order.delay.exchange` | 延迟关单交换机 |
+| Queue | `seckill.order.delay.queue` | 延迟关单队列，routing key `seckill.order.delay`；队列级 TTL（同 `pay-timeout`，默认 30000ms），到期经 DLX 转到 close exchange |
+| Direct Exchange | `seckill.order.close.exchange` | 关单交换机 |
+| Queue | `seckill.order.close.queue` | 关单队列，routing key `seckill.order.close`；异常/非法消息经 DLX 进入统一 DLQ |
 | Direct Exchange | `seckill.order.dlx.exchange` | 死信交换机 |
-| Queue | `seckill.order.dlx.queue` | 死信队列，routing key `seckill.order.dead` |
+| Queue | `seckill.order.dlx.queue` | 统一死信队列，routing key `seckill.order.dead`，无自动消费者 |
 
-消费者使用手动 ACK、prefetch 20、并发 4–8、`default-requeue-rejected=false`。业务失败会尝试 Redis 补偿后 ACK；系统异常本地重试（默认 3 次，退避基数 200ms）后 `nack(requeue=false)` 进入 DLQ。可通过 RabbitMQ 管理台 <http://localhost:15672>（本地默认 `seckill` / `seckill123`）查看队列堆积、消费者数量与死信。可靠性边界见 [architecture.md](architecture.md)。
+消费者使用手动 ACK、prefetch 20、并发 4–8、`default-requeue-rejected=false`。`OrderMessageConsumer` 消费订单队列；`OrderCloseMessageConsumer` 消费关单队列。下单消费者遇到业务失败时先补偿 Redis 预扣再 ACK（补偿失败进入 DLQ）；关单消费者成功或无需关单时 ACK；两者遇到系统异常都本地重试（默认 3 次，退避基数 200ms），耗尽后 `nack(requeue=false)` 进入 DLQ。延迟关单消息在订单创建事务提交后发送；发送失败由定时兜底扫描补偿。可通过 RabbitMQ 管理台 <http://localhost:15672>（本地默认 `seckill` / `seckill123`）查看队列堆积、消费者数量与死信。可靠性边界见 [architecture.md](architecture.md)。
+
+### 5.6 模拟支付
+
+`POST /api/v1/orders/{orderNo}/pay` · 登录
+
+- 无请求体。
+- 仅订单所有者可操作；订单不存在或属于他人统一返回 `4040`（不暴露订单是否存在）。
+- 同一订单的支付与关单通过数据库行锁串行化；支付成功在同一个事务中把订单从 `PENDING(0)` 改为 `PAID(1)` 并插入一张 `t_user_coupon`（`order_no` 唯一约束）。
+- 已支付订单再次调用返回 `code=0`、`message="订单已支付，无需重复支付"`，不会重复发券。
+- 已关闭/已过期订单、或并发状态变化导致支付落空时返回 `6004`。
+- 成功 `message="支付成功，优惠券已发放"`，`data` 为订单详情（`OrderVO`，`status=PAID`、`statusText=已支付`、带 `paidAt`）。
+
+响应示例（省略部分订单字段，完整字段见 5.2 节）：
+
+```json
+{
+  "code": 0,
+  "message": "支付成功，优惠券已发放",
+  "data": {
+    "orderNo": "S2026122414552000000001",
+    "status": "PAID",
+    "statusText": "已支付",
+    "paidAt": "2026-12-24 14:55:20"
+  },
+  "timestamp": 1798000000000
+}
+```
+
+### 5.7 查询我的优惠券
+
+`GET /api/v1/users/me/coupons?page=1&size=10` · 登录
+
+- `page` 从 1 开始，`size` 取 1–50，非法返回 `4001`。
+- 按领取时间、用户券 ID 倒序；返回 `PageResult<UserCouponVO>`。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `orderNo` | string | 发券来源订单号 |
+| `couponId` | long | 优惠券模板 ID |
+| `faceValue` | number | 面值快照（元） |
+| `status` | int | 0 未使用、1 已使用、2 已过期 |
+| `statusText` | string | 未使用 / 已使用 / 已过期 / 未知 |
+| `receivedAt` | datetime | 领取时间 |
+
+当前只实现“支付成功发券 + 查询”，优惠券核销、过期流转与退款在后续迭代。
+
+### 5.8 超时关单与失败处理（Day 3）
+
+- **主路径**：订单创建事务提交后由 `OrderCloseAfterCommitListener` 发送 `OrderCloseMessage`（`orderNo`、`expireAt`）到延迟队列；队列级 TTL 到期后经 DLX 进入关单队列，由 `OrderCloseMessageConsumer` 调用 `OrderCloseService`。
+- **兜底路径**：`OrderTimeoutFallbackTask` 默认每 15 秒扫描 `status=0` 且 `expire_at` 已超过“当前时间 - 5 秒宽限”的订单，单批默认 100 条。两条路径共用同一 CAS SQL，重复关单消息或并发扫描不会重复关单、也不会重复回补库存。
+- **关单语义**：仅 `status=0` 且 `expire_at <= now` 可关闭；关闭后订单查询返回 `CLOSED`、支付返回 `6004`，数据库与 Redis 库存各回补一次。按照产品约定，关单**不恢复** `users` 集合与 `userId → orderNo` 映射，即不恢复购买资格；重复抢购仍返回原订单号（`code=0`）。
+- **失败处理**：数据库关单与库存回补在同一事务，失败回滚；消费端本地重试耗尽或消息非法进入统一 DLQ；Redis 库存回补在数据库提交后执行，失败会重试并记录 ERROR，不回滚已提交的数据库关单。
+- 修改 `pay-timeout` 后需删除旧延迟队列并重启（避免队列参数不一致）；详见 README 已知限制与 [architecture.md](architecture.md)。
 
 ## 6. 调用示例
 
@@ -622,9 +679,19 @@ curl -s "$BASE/api/v1/users/me/orders?page=1&size=10" \
 # 11) 管理端库存与订单对账（把 1 替换为实际活动 ID）
 curl -s "$BASE/api/v1/admin/activities/1/stats" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 12) 模拟支付（Day 3；把 <orderNo> 替换为待支付订单号，默认需在 30 秒内调用）
+curl -s -X POST "$BASE/api/v1/orders/<orderNo>/pay" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 13) 查询我的优惠券（支付成功后应看到一张未使用券）
+curl -s "$BASE/api/v1/users/me/coupons?page=1&size=10" \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 > 要让上面的抢购示例成功，活动必须处于可抢购窗口内。第 5 步示例中的日期是固定示例值；实际演示时请把 `startTime` 设为当前时间之前、`endTime` 设为当前时间之后，或使用已经存在的进行中活动。重复执行第 8 步会返回 `code=0` 和同一 `orderNo`，可用于验证幂等；同一用户每秒超过 5 次请求会返回 `4290`。
+>
+> Day 3 演示默认 `pay-timeout=30s`：订单在 30 秒内未支付会经延迟队列（兜底扫描约 15 秒周期）自动关闭，库存回补但购买资格保留。想留足支付时间，可设置 `ORDER_PAY_TIMEOUT=30m` 后删除旧延迟队列并重启应用。
 
 PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并显式设置 `-ContentType 'application/json; charset=utf-8'`，避免 PowerShell 对引号与 JSON 的转义差异。
 
@@ -643,7 +710,7 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 | 6001 | ACTIVITY_NOT_STARTED | 活动未开始 | 抢购接口：当前时间早于活动开始时间 |
 | 6002 | ACTIVITY_ENDED | 活动已结束 | 抢购接口：活动已结束或达到结束时间；发布校验 |
 | 6003 | STOCK_EMPTY | 优惠券已抢光 | 抢购接口：Redis 库存不足；消费端数据库 CAS 不足会走补偿路径，不直接返回给抢购响应 |
-| 6004 | ORDER_STATUS_INVALID | 订单状态不允许当前操作 | 预留；后续支付/关单接口使用 |
+| 6004 | ORDER_STATUS_INVALID | 订单状态不允许当前操作 | 模拟支付：订单已关闭/已过期，或并发状态变化导致支付落空 |
 
 错误响应示例：
 
@@ -661,7 +728,7 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 | 路径 | 说明 |
 | --- | --- |
 | `GET /actuator/health` | 健康检查，包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件；`redis` 由自定义 `RedisPingHealthIndicator` 只发送 PING，避免旧版 Redis 的 INFO 输出导致误报；`rabbit` 由 Spring Boot AMQP 健康检查提供 |
-| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.2.0`、`stage=day2` |
+| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.3.0`、`stage=day3` |
 | `GET /v3/api-docs` | OpenAPI 3 JSON |
 | `GET /doc.html` | Knife4j 页面 |
 | `http://localhost:15672` | RabbitMQ 管理台（本地默认 `seckill` / `seckill123`），非 Spring Boot 端点 |
@@ -681,3 +748,4 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 
 - **2026-12-23 · Day 1**：首次发布。认证、活动查询、管理端创建/发布、缓存与实时库存接口；统一错误码与文档。
 - **2026-12-24 · Day 2**：新增抢购下单、单条订单查询、我的订单分页、管理端活动统计接口；补充 `QUEUED` 异步语义、订单状态、幂等与限流错误码说明、RabbitMQ 消息与拓扑、调用示例；健康检查加入 RabbitMQ。
+- **2026-12-24 · Day 3**：新增模拟支付 `POST /api/v1/orders/{orderNo}/pay` 与我的优惠券 `GET /api/v1/users/me/coupons`；启用 `6004`；添加 TTL + DLX 延迟关单、兜底扫描、afterCommit 发送、支付/关单并发与失败处理说明；补充延迟/关单/死信队列拓扑和 Day 3 调用示例。

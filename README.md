@@ -2,7 +2,21 @@
 
 一个面向校招/实习后端岗位的完整秒杀项目：采用 Spring Boot 单体分层架构，聚焦高并发场景下的库存一致性、幂等与可靠性设计。
 
-> 当前进度：**Day 1–Day 2 已完成**。Day 2 已接入 Redis + Lua 原子预扣、一人一单、幂等下单映射、单用户限流、RabbitMQ 异步创建订单、订单查询与管理端对账统计。项目已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）环境下完成真实验收：**54 个测试通过、47 项 Day 2 验收检查通过、44 项 Day 1 冒烟回归通过**；200 并发抢 100 库存的结果为成功 100、售罄 100、无超卖与重复订单。Day 2 详细记录见 [docs/day2-report.md](docs/day2-report.md)。
+> 当前进度：**Day 1–Day 3 已完成**。Day 2 接入 Redis + Lua 原子预扣、一人一单、幂等下单映射、单用户限流、RabbitMQ 异步创建订单与订单查询；Day 3 加入模拟支付与发券、TTL + DLX 延迟关单、关单后的 DB/Redis 库存回补、兜底扫描和死信处理。项目已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）下完成真实验收：**89 个单元测试通过、Day 3 验收 61/61 通过、Day 1 冒烟回归 44/44 通过**（Day 2 验收 47/47 为 Day 2 阶段记录）；Day 3 首轮发现 `DATETIME` 秒级精度会让延迟关单消息早到并被 ACK，已改为 `DATETIME(6)` 后复验通过。Day 3 详细记录见 [docs/day3-report.md](docs/day3-report.md)。
+
+## 文档怎么读
+
+文档按读者分为两类，并保留每日验收记录与技术参考：
+
+| 文档 | 适合谁 | 内容 |
+| --- | --- | --- |
+| [docs/learning-guide.md](docs/learning-guide.md) | **给我自己看** | 从业务问题到代码实现的学习手册：每个设计为什么这样做、怎么做到、如何验证、面试怎么讲 |
+| [docs/resume-project.md](docs/resume-project.md) | **简历 / 面试官** | PROJECT 经历写法、核心亮点、量化结果、面试讲述提纲 |
+| [docs/architecture.md](docs/architecture.md) | 技术参考 | 架构图、请求流程、数据模型、Redis/Lua、一致性与失败处理 |
+| [docs/api.md](docs/api.md) | 技术参考 / 联调 | 全部接口、参数、响应、错误码与调用示例 |
+| [docs/day3-report.md](docs/day3-report.md) | 验收记录 | Day 3 验收证据、延迟关单精度问题复盘、复现步骤 |
+| [docs/day2-report.md](docs/day2-report.md) | 验收记录 | Day 2 并发与异步订单验收（历史） |
+| [docs/day1-report.md](docs/day1-report.md) | 验收记录 | Day 1 基础工程与缓存验收（历史） |
 
 ## 已实现能力
 
@@ -31,7 +45,20 @@
 - **订单查询**：单条订单查询（未落库时可返回 `QUEUED` 排队快照）与我的订单分页查询；只允许查看本人订单
 - **管理端对账统计**：返回 DB/Redis 库存、Redis 已购人数与各状态订单数
 - **订单表与初始化 SQL**：新增 `t_order`，初始化脚本支持重复执行
-- **测试与验收**：54 个测试（JUnit 5 + Mockito）+ Day 2 并发验收脚本（47 项检查）+ Day 1 冒烟回归
+- **测试与验收（Day 2 阶段记录）**：当时 54 个测试（JUnit 5 + Mockito）+ Day 2 并发验收脚本（47 项检查）+ Day 1 冒烟回归；Day 3 加入后全量单测为 89 个，见下文“当前验证结果”
+
+### Day 3 支付、关单与补偿
+
+- **延迟关单队列（TTL + DLX）**：`seckill.order.delay.queue` 设置队列级 `x-message-ttl`（与 `pay-timeout` 一致），消息到期后经 DLX 路由到 `seckill.order.close.queue`
+- **事务提交后发延迟消息**：订单创建成功后在 `afterCommit` 阶段发送延迟关单消息，避免消费者在订单事务提交前查不到订单；发送失败只记录日志，由兜底扫描托底
+- **关单消费者**：手动 ACK；非法消息直接 NACK 到统一死信队列；关单异常本地退避重试，耗尽后进入死信队列
+- **CAS 超时关单**：`status=0 AND expire_at <= now` 才允许关闭；同一数据库事务中回补 `t_seckill_coupon.available_stock`，失败则整体回滚
+- **关单库存回补**：事务提交后执行 `restore_stock.lua`，通过 `seckill:compensate:{orderNo}` 幂等标记保证只回补一次；只恢复库存，不恢复 `users` 集合和 `userId → orderNo` 映射，即“回补库存但不恢复购买资格”
+- **兜底扫描任务**：`OrderTimeoutFallbackTask` 每 15 秒扫描已过宽限期（默认 5 秒）的待支付订单，按批处理（默认 100 笔）；与延迟消息消费者的关单操作通过 CAS 保证只生效一次
+- **模拟支付与发券**：支付入口用 `SELECT ... FOR UPDATE` 锁定订单行，关单入口用 CAS 更新；两者由 InnoDB 行锁串行化。支付成功在同一事务中更新订单状态并插入一张 `t_user_coupon`；重复支付幂等返回成功且不重复发券；已关闭/已过期支付返回 `6004`
+- **我的优惠券**：分页查询本人优惠券（面值、状态、领取时间），支持 `UNUSED/USED/EXPIRED` 状态展示
+- **时间精度修复**：`t_order.expire_at/paid_at/closed_at` 使用 `DATETIME(6)`；旧库初始化脚本包含可重复执行的 `ALTER TABLE` 升级语句，避免延迟消息早到时被误判为“无需关单”而丢消息
+- **测试与验收**：89 个单元测试（Day 1 17 + Day 2 37 + Day 3 35）、Day 3 全链路验收脚本 61 项检查、Day 1 冒烟回归 44 项
 
 ## 技术栈
 
@@ -62,16 +89,22 @@ JWT 登录拦截器 ──▶ ADMIN 角色拦截器（仅 /api/v1/admin/**）
 Controller ──▶ Service ──▶ Mapper ──▶ MySQL
    │              │
    │              ├──▶ Redis：活动/空值缓存、实时库存、users Set、
-   │              │           幂等映射、QUEUED 快照、订单号序列、限流计数
+   │              │           幂等映射、QUEUED 快照、订单号序列、限流计数、补偿标记
    │              │
-   │              └──▶ RabbitMQ：seckill.order.exchange
-   │                                │
-   │                                ▼
-   │                     OrderMessageConsumer（手动 ACK）
-   │                                │
-   │                                ▼
-   │                     OrderCreationService ──▶ MySQL：t_order + 库存 CAS
+   │              └──▶ RabbitMQ：
+   │                   seckill.order.exchange → order.queue → OrderMessageConsumer
+   │                                                        → OrderCreationService（库存 CAS + 订单落库）
    │
+   │                   OrderCreationService ──afterCommit──▶ delay.exchange
+   │                                                        → delay.queue（TTL）
+   │                                                        → close.exchange → close.queue
+   │                                                        → OrderCloseMessageConsumer
+   │                                                        → OrderCloseService（关单 + DB 库存回补）
+   │                                                                  │
+   │                                                                  └─afterCommit─▶ restore_stock.lua（Redis 回补）
+   │                   重试耗尽/非法消息 → dlx.exchange → dlq.queue
+   │
+   └──▶ OrderTimeoutFallbackTask（定时兜底）──▶ OrderCloseService
    └──▶ Actuator：MySQL / Redis / RabbitMQ / Disk 健康检查
 ```
 
@@ -96,9 +129,9 @@ docker compose ps             # 等待 mysql、redis、rabbitmq 变为 healthy
 
 RabbitMQ 管理台：<http://localhost:15672>，默认账号 `seckill` / `seckill123`（仅用于本地开发）。
 
-首次初始化 MySQL 数据卷时会自动执行 [db/init.sql](db/init.sql)，创建 `seckill` 库、`t_user`、`t_activity`、`t_seckill_coupon`、`t_order` 四张业务表和默认管理员。
+首次初始化 MySQL 数据卷时会自动执行 [db/init.sql](db/init.sql)，创建 `seckill` 库、`t_user`、`t_activity`、`t_seckill_coupon`、`t_order`、`t_user_coupon` 五张业务表和默认管理员。
 
-如果数据卷已经存在但缺少表（例如从 Day 1 升级到 Day 2，需要补 `t_order` 或 `role` 列），手动执行初始化脚本：
+如果数据卷已经存在但缺少表（例如从 Day 1/Day 2 升级到 Day 3，需要补 `t_user_coupon` 表或把 `t_order` 时间列升级为 `DATETIME(6)`），手动执行初始化脚本：
 
 ```bash
 # Linux / macOS / Git Bash
@@ -133,6 +166,8 @@ Windows PowerShell：
 
 默认管理员（仅本地开发使用）：`admin` / `Admin@123456`。
 
+> Day 3 的支付超时默认是 **30 秒**（`seckill.order.pay-timeout`，可用 `ORDER_PAY_TIMEOUT` 覆盖），方便本地观察延迟关单；生产环境建议设为 `30m`。该值同时是延迟队列的 `x-message-ttl`，修改后需要删除旧的 `seckill.order.delay.queue` 再重启（RabbitMQ 拒绝声明参数不同的同名队列）。
+
 ### 3. 在 IntelliJ IDEA 中打开并运行
 
 本仓库可以直接作为 Maven 项目在 IntelliJ IDEA 中打开。
@@ -149,7 +184,7 @@ Windows PowerShell：
 4. 配置 JDK 17：**File > Project Structure > Project**，SDK 选择 JDK 17（本机已有 `D:\Java\Java17`），Language level 选择 17；Maven 设置中保持使用项目自带的 Maven Wrapper（`Use Maven wrapper`）。
 5. 打开 `src/main/java/com/example/seckill/SeckillApplication.java`，点击 `main` 方法左侧的绿色运行按钮。默认配置会直接连接 Docker Compose 的 MySQL（`localhost:3306`）、Redis（`localhost:6379`）与 RabbitMQ（`localhost:5672`），不需要设置 `DB_URL` 等环境变量。
 6. 看到日志 `Started SeckillApplication` 后，访问 <http://localhost:8080/doc.html>。如果 Windows 控制台中文日志乱码，在运行配置的 VM options 中加入 `-Dfile.encoding=UTF-8`。
-7. 需要跑验收时，在项目根目录执行 `python scripts/day2-acceptance-test.py`（应用需已启动）。该脚本会写测试数据，详细参数见下文。
+7. 需要跑验收时，在项目根目录执行 `python scripts/day2-acceptance-test.py` 或 `python scripts/day3-acceptance-test.py`（应用需已启动）。脚本会写测试数据，详细参数见下文。
 
 > IDEA 生成的 `.idea/` 目录和 `*.iml` 文件已在 `.gitignore` 中忽略，不会进入 Git。运行前确认没有其他进程占用 8080 端口。
 
@@ -194,6 +229,7 @@ $env:RABBITMQ_VHOST = '/'
 | `RABBITMQ_VHOST` | `/` | vhost |
 | `JWT_SECRET` | `change-me-seckill-dev-secret-key-2026-at-least-32-bytes` | HS256 签名密钥，**至少 32 字节**；生产环境必须覆盖 |
 | `JWT_EXPIRE` | `24h` | Token 有效期 |
+| `ORDER_PAY_TIMEOUT` | `30s` | 待支付截止时间，也是延迟关单队列 TTL；本地演示用 30s，生产建议 30m |
 
 > Compose 通过 `RABBITMQ_DEFAULT_USER` / `RABBITMQ_DEFAULT_PASS` 创建 RabbitMQ 初始账号，应用读取的是 `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD`。使用本机 RabbitMQ 时，请确认这两个账号一致；如果修改了 Compose 的 MySQL 密码，也请同步设置应用的 `DB_PASSWORD`。
 
@@ -210,13 +246,15 @@ $env:RABBITMQ_VHOST = '/'
 | POST | `/api/v1/admin/activities/{id}/publish` | ADMIN | 发布活动并预热 Redis 库存 |
 | POST | `/api/v1/seckill/{activityId}/orders` | 登录 | 提交抢购请求，Redis 预扣后异步落库，返回 `QUEUED` |
 | GET | `/api/v1/orders/{orderNo}` | 登录 | 查询本人订单；未落库且排队快照存在时返回 `QUEUED` |
+| POST | `/api/v1/orders/{orderNo}/pay` | 登录 | 模拟支付；幂等成功，成功发一张优惠券；已关闭/已过期返回 `6004` |
 | GET | `/api/v1/users/me/orders` | 登录 | 分页查询本人已落库订单，不含 `QUEUED` |
+| GET | `/api/v1/users/me/coupons` | 登录 | 分页查询本人优惠券，按领取时间倒序 |
 | GET | `/api/v1/admin/activities/{id}/stats` | ADMIN | 查看 DB/Redis 库存与订单统计，用于对账验收 |
 
 - 业务结果统一返回 HTTP 200，由响应体 `code` 判断成功与否（`0` 为成功）。
 - 受保护接口请求头：`Authorization: Bearer <token>`。
 - 抢购首次成功与重复提交均返回 `code=0`、`data.status=QUEUED`；重复提交返回同一订单号并带不同 `message`。抢购后请轮询订单查询接口等待落库。
-- 完整字段、校验规则、错误码与 curl 示例见 [docs/api.md](docs/api.md)。
+- Day 3 超时关单默认 30 秒；订单关闭后支付返回 `6004`，库存回补但用户购买资格保留，重复抢购仍返回原订单号。完整字段、校验规则、错误码与 curl 示例见 [docs/api.md](docs/api.md)。
 
 ## Redis Key 设计
 
@@ -228,13 +266,14 @@ $env:RABBITMQ_VHOST = '/'
 | `seckill:users:{activityId}` | Set | 首次写入时设为库存 Key 的剩余 TTL，不续期 | 已购用户集合，一人一单 |
 | `seckill:order:{activityId}:{userId}` | String | 与库存 Key 相同 | 用户资格/订单映射，幂等重复请求返回同一订单号 |
 | `seckill:queued:{orderNo}` | String（userId） | 24 小时 | 抢购成功但订单尚未落库的排队快照，用于订单查询返回 `QUEUED` |
-| `seckill:compensate:{orderNo}` | String | 24 小时 | 回滚补偿幂等键，防止同一订单重复回补库存 |
+| `seckill:compensate:{orderNo}` | String | 24 小时 | 回滚/关单库存补回的共用幂等键，防止同一订单重复回补库存 |
 | `seckill:seq:order:{yyyyMMdd}` | String（整数） | 2 天 | 订单号日序列，`INCR` 生成 |
 | `seckill:limit:user:{userId}:{epochSecond}` | String（整数） | 约 2 秒 | 单用户自然秒固定窗口限流计数 |
 
 - 所有 Key 统一通过 `RedisKeys` 生成。
 - 发布活动时会清理 `seckill:activity:{id}`、`seckill:null:activity:{id}` 和 `seckill:users:{id}`，再写入库存。
 - `seckill:order:{activityId}:{userId}` 是幂等与一人一单的第一层；数据库 `uk_user_activity` 是最终兜底。`seckill:queued:{orderNo}` 只服务于“已受理未落库”的查询体验，不参与最终一致性判断。
+- `restore_stock.lua` 只增加库存并写补偿幂等标记，**不删除** `users` 集合和订单映射：超时关单回补库存，但不恢复购买资格。支付成功与库存/优惠券发放不再改动 Redis 库存。
 
 ## 测试与验收
 
@@ -248,6 +287,9 @@ python scripts/day1-smoke-test.py
 # Day 2 端到端与并发验收（需要应用已启动，默认访问 localhost:8080、
 # MySQL 3306、Redis 6379，以及 RabbitMQ 管理 API http://localhost:15672）
 python scripts/day2-acceptance-test.py
+
+# Day 3 支付、发券、超时关单、并发支付/关单与死信验收（约 35 秒，含一次 30 秒等待）
+python scripts/day3-acceptance-test.py
 ```
 
 Windows 下将 `./mvnw` 替换为 `.\mvnw.cmd`。Day 2 脚本常用参数：
@@ -260,13 +302,24 @@ python scripts/day2-acceptance-test.py --skip-rabbit
 
 `--base-url`、`--admin-username`、`--admin-password`、`--users`（默认 200）、`--stock`（默认 100）、`--worker-threads`（默认 16）、`--rabbit-management-url`（默认 `http://127.0.0.1:15672`）、`--rabbit-user`、`--rabbit-password`、`--skip-rabbit`。`--users` 必须大于等于 `--stock`；脚本会写入测试用户和活动，且不做数据清理。
 
+Day 3 脚本常用参数（同样默认访问 8080、MySQL 3306、Redis 6379、RabbitMQ 管理台；完整参数见 `--help`）：
+
+```bash
+python scripts/day3-acceptance-test.py --help
+python scripts/day3-acceptance-test.py --delay-ttl-ms 30000
+python scripts/day3-acceptance-test.py --skip-rabbit
+```
+
+脚本会创建测试用户、活动与订单，等待订单接近 `expire_at` 后并发触发支付/关单，并轮询订单终态（关单等待最长约 40 秒，整个脚本通常约 35 秒），最后向死信队列故意注入一条非法消息（不做数据清理）。若修改 `pay-timeout`，需要同步传入 `--delay-ttl-ms`。
+
 当前验证结果：
 
-- **测试**：`54` 个 JUnit 测试全部通过（JWT/认证/健康检查 + 秒杀服务、订单创建、订单查询、消费者、订单号、限流器、统计服务）。
-- **Day 2 验收**：`47/47` 项检查通过。默认场景 200 并发用户抢 100 库存，耗时约 0.52 秒，成功 100、售罄 100；100 个订单号与用户均唯一，数据库 `available_stock=0`，无负库存。
-- **Day 1 回归**：`44/44` 项冒烟检查通过。
+- **测试**：`89` 个 JUnit 测试全部通过（Day 1 基础 17 + Day 2 37 + Day 3 35：支付、关单、库存回补、优惠券查询、延迟关单生产者/消费者/提交后监听器/兜底任务）。
+- **Day 3 验收**：`61/61` 项检查通过（2026-12-24，v0.3.0）。覆盖支付成功发券、重复支付幂等、并发支付/关单竞争只有一种终态、延迟关单在到期后 5 秒内触发（实测延迟 0.0s）、关单后 DB/Redis 库存同时回补且购买资格保留、重复关单不重复回补、非法关单消息进入统一 DLQ；首次运行暴露的 `DATETIME` 精度问题与修复经过见验收报告。
+- **Day 1 回归**：`44/44` 项冒烟检查通过（v0.3.0）。
+- **Day 2 验收**：`47/47` 项检查通过（Day 2 阶段记录）。默认场景 200 并发用户抢 100 库存，耗时约 0.52 秒，成功 100、售罄 100；100 个订单号与用户均唯一，数据库 `available_stock=0`，无负库存。
 - **环境**：Windows + Docker Compose，MySQL 8.0.46、Redis 7.2-alpine、RabbitMQ 3.13-management-alpine，三个容器均为 `healthy`；应用使用默认连接参数启动，健康检查所有组件为 `UP`。
-- 详细证据、RabbitMQ 拓扑检查、复现命令与已知限制见 [docs/day2-report.md](docs/day2-report.md)；Day 1 历史记录见 [docs/day1-report.md](docs/day1-report.md)。
+- 详细证据、消息拓扑检查、复现命令与已知限制见 [docs/day3-report.md](docs/day3-report.md)；Day 2 见 [docs/day2-report.md](docs/day2-report.md)；Day 1 历史记录见 [docs/day1-report.md](docs/day1-report.md)。
 
 > 说明：`day1-smoke-test.py` 与 `day2-acceptance-test.py` 是验收脚本，不是持续压测工具；Day 2 脚本的 200 并发场景用于验证/演练并发一致性，不能替代长期压测与容量评估。
 
@@ -280,29 +333,34 @@ seckill/
 ├── mvnw / mvnw.cmd / .mvn/   # Maven Wrapper
 ├── scripts/
 │   ├── day1-smoke-test.py    # Day 1 端到端冒烟脚本
-│   └── day2-acceptance-test.py # Day 2 功能 + 并发 + RabbitMQ 验收脚本
+│   ├── day2-acceptance-test.py # Day 2 功能 + 并发 + RabbitMQ 验收脚本
+│   └── day3-acceptance-test.py # Day 3 支付/发券/延迟关单/并发与死信验收脚本
 ├── src/main/java/com/example/seckill/
 │   ├── SeckillApplication.java
-│   ├── common/               # Result、ErrorCode、OrderStatus、BizException、全局异常处理
-│   ├── config/               # Web、MyBatis-Plus、Jackson、OpenAPI、RedisConfig、订单/限流配置、健康检查
-│   ├── controller/           # 认证、活动、秒杀、订单、管理端活动与统计接口
+│   ├── common/               # Result、ErrorCode、ActivityStatus、OrderStatus、UserCouponStatus、BizException、全局异常处理
+│   ├── config/               # Web、MyBatis-Plus、Jackson、OpenAPI、Redis/Lua、订单/限流配置、健康检查
+│   ├── controller/           # 认证、活动、秒杀、订单/支付、优惠券、管理端活动与统计接口
 │   ├── dto/                  # 请求对象与参数校验
-│   ├── entity/               # User / Activity / SeckillCoupon / Order
-│   ├── mapper/               # MyBatis-Plus Mapper（发布 CAS、库存 CAS、订单查询）
-│   ├── mq/                   # RabbitMQ 拓扑、消息、生产者、消费者
+│   ├── entity/               # User / Activity / SeckillCoupon / Order / UserCoupon
+│   ├── mapper/               # MyBatis-Plus Mapper（发布 CAS、库存 CAS、订单 CAS/支付/过期查询）
+│   ├── mq/                   # RabbitMQ 拓扑、订单与延迟关单消息、生产者、消费者、afterCommit 监听器
 │   ├── security/             # JWT 工具、上下文、拦截器
-│   ├── service/              # 认证、活动、Lua 秒杀、限流、订单号、订单创建/查询、统计
+│   ├── service/              # 认证、活动、Lua 秒杀、限流、订单号、订单创建/支付/关单/查询、统计、优惠券查询
+│   ├── task/                 # OrderTimeoutFallbackTask（超时关单兜底扫描）
 │   ├── util/                 # Redis Key 统一定义
 │   └── vo/                   # 响应对象
 ├── src/main/resources/
 │   ├── application.yml
-│   └── lua/                  # seckill.lua、rollback.lua、rate_limit.lua
-├── src/test/java/            # JUnit 5 + Mockito 测试（54 个）
+│   └── lua/                  # seckill.lua、rollback.lua、rate_limit.lua、restore_stock.lua
+├── src/test/java/            # JUnit 5 + Mockito 测试（89 个）
 └── docs/
+    ├── learning-guide.md     # 给自己看的详细学习手册
+    ├── resume-project.md     # 简历项目描述与面试表达
     ├── api.md                # 接口文档
     ├── architecture.md       # 架构与设计说明
     ├── day1-report.md        # Day 1 验收报告（历史）
-    └── day2-report.md        # Day 2 验收报告
+    ├── day2-report.md        # Day 2 验收报告（历史）
+    └── day3-report.md        # Day 3 验收报告
 ```
 
 ## 关键设计取舍
@@ -314,24 +372,31 @@ seckill/
 - **写订单异步化**：抢购接口只做限流、时间校验、Lua 预扣与消息发送，不在 HTTP 线程里直接写订单库；RabbitMQ 消费者在消费线程中异步完成库存 CAS 与订单插入。这样能削峰，但必须同时处理确认超时、消费失败、重复消费与死信。
 - **发布不是 DB 与 Redis 的原子事务**：先把状态 CAS 从草稿改为已发布并提交，再预热 Redis；Redis 异常时补偿回滚状态。极端进程崩溃窗口、补偿失败会留下需要人工核对的状态，日志中已明确标记；更可靠的本地消息表/对账方案放在后续迭代。这一取舍会在 [docs/architecture.md](docs/architecture.md) 中展开。
 - **限流简单可解释**：单用户按自然秒固定窗口，Lua 原子执行；它防止单个用户刷接口，但不做全局限流、IP 限流或活动总 QPS 控制，秒边界附近可能产生约两倍瞬时突发。
+- **延迟关单做“双保险”**：订单事务提交后发送 TTL + DLX 延迟消息作为主路径；定时兜底扫描处理消息发送失败或丢失。两者共用 `OrderCloseService` 的 CAS 关单，数据库保证只会关闭一次。代价是支付时限由队列 TTL 决定、修改配置要重建队列，且数据量增长后扫描表需要合适索引/分片。
+- **关单的 DB 与 Redis 回补不做分布式事务**：DB 中“CAS 关单 + 库存回补”在同一事务；Redis 回补放到 `afterCommit`，用补偿标记防重。这样不会出现 DB 未关单但 Redis 先加库存的不可逆错误；Redis 失败时宁可让 Redis 库存偏低并记录待对账，也不把已提交的关单回滚。
+- **支付与关单用数据库行锁 + CAS 串行化**：支付入口先 `SELECT ... FOR UPDATE` 再按状态与 `expire_at` 判断；关单入口直接执行 `UPDATE ... WHERE status=0 AND expire_at <= now`。两者都会锁定同一订单行，因此并发时只会产生一个终态；已支付订单重复支付直接幂等返回，不在事务中重复插券；`t_user_coupon.order_no` 唯一索引是发券幂等的最后防线。
 
 ## 已知限制
 
-- 支付、超时关单、库存回补尚未实现；当前落库订单状态只有 `PENDING(0)`，`PAID/CLOSED` 为后续状态流转预留。订单列表不包含仍在排队的 `QUEUED` 订单。
+- **支付是模拟实现**：没有接入真实支付渠道、回调验签、对账与退款；优惠券只完成“支付成功发一张、幂等查询”，没有核销/使用、过期、折扣计算与按活动退款。订单列表仍不包含还在排队的 `QUEUED` 订单。
 - 发送确认超时存在经典的不确定窗口：客户端认为发送失败并回滚 Redis，但 Broker 实际可能已收消息；当前依靠消费幂等、订单唯一索引与库存 CAS 防止重复订单/超卖，但不保证 Redis 库存与订单数量绝对一致，后续需要本地消息表/Outbox 与对账修复。
-- 消费者遇到系统异常会本地重试，耗尽后进入 DLQ，且不自动回滚 Redis 预扣（数据库事务状态不确定）；此时需运维/后续任务处理死信并核对。没有死信自动重放与告警。
-- 活动状态 2（已结束）尚无定时任务自动迁移，目前只体现为枚举、发布校验与抢购时的时间/状态判断。
+- 消费者遇到系统异常会本地重试，耗尽后进入 DLQ，且不自动回滚 Redis 预扣（数据库事务状态不确定）；延迟关单消息重试耗尽或字段非法也会进入统一 DLQ，但当前没有死信自动重放、告警与运维页面。
+- 关单后的 Redis 库存回补在数据库事务提交后执行，是 best-effort：失败会按配置重试并记录 ERROR，但不会回滚已提交的数据库关单，也不会自动补齐；Redis 库存键不存在或 Redis 长时间不可用时需要人工/定时对账（数据库库存已正确回补）。
+- `seckill.order.delay.queue` 的 TTL 是**队列级参数**（不是每条消息单独设置）；`pay-timeout` 是全局配置，修改后需要停止应用并删除旧队列再重启，否则 RabbitMQ 会因队列参数不一致拒绝声明。所有订单使用同一支付时限，不能按订单设置不同的延迟时间。
+- 兜底扫描任务每 15 秒扫描一次（可配置），最小关闭延迟 = 到期时间 + 宽限期（默认 5 秒）。多实例部署时每个实例都会扫描，依赖关单 CAS 保证同一订单只关闭/回补一次，没有额外的分布式调度锁。
+- 活动状态 2（已结束）尚无定时任务自动迁移，目前只体现为枚举、发布校验与抢购时的时间/状态判断；也没有活动结束后的自动对账。
 - 无退出登录、Token 刷新/吊销机制；JWT 在有效期内有效。无 CORS 配置；Knife4j 与 Actuator 默认无认证，仅适合本地/内网开发环境。
 - 管理端仅有创建、发布与统计，无活动编辑、下架、库存调整接口。
 - 活动详情缓存与数据库之间是最终一致；Redis 不可用时详情展示数据库库存快照，但抢购与限流会 fail-closed 返回 5000，不降级到数据库抢购。若 Redis 数据丢失，`users`/`order` 幂等键也可能丢失，最终仍由数据库唯一索引与库存 CAS 兜底。
-- 限流为单用户固定窗口，不是全局/活动级限流；没有支付、关单、缓存对账的完整状态机。
+- 限流为单用户固定窗口，不是全局/活动级限流；秒边界附近可能出现约两倍瞬时突发。
 - 日志级别默认 `com.example.seckill: debug`，本地联调 SQL 日志较多；长期运行时建议调整为 `info`。
-- 验收脚本不是持续压测工具，Day 2 并发场景只验证一次性并发一致性，不测长时间稳定性与容量拐点；尚未接入 Prometheus 指标与链路追踪。
+- 验收脚本不是持续压测/故障注入工具：Day 2 并发场景只验证一次性并发一致性；Day 3 脚本验证了超时关单、并发支付/关单、重复关单和非法关单进 DLQ，但没有断网、杀 Broker、杀数据库等真实故障注入，也没有长时间稳定性与容量拐点测试；尚未接入 Prometheus 指标与链路追踪。
 
 ## 后续迭代
 
-- **可靠性增强**：本地消息表/Outbox、事务消息或定时对账；DLQ 重放与告警；发送确认超时的核账任务。
-- **支付与关单**：模拟支付、订单状态机、TTL + DLX 延迟关单、超时库存回补与幂等处理。
-- **结束与对账**：活动结束定时任务、Redis/数据库库存与订单对账、异常修复脚本。
-- **观测与压测**：Prometheus 指标、P95/P99、持续压测与瓶颈分析（连接池、Lua、日志、消费者并发）。
-- **交付与面试准备**：部署说明、项目复盘、简历描述与追问演练。
+- **可靠性增强**：本地消息表/Outbox（覆盖订单落库、延迟消息发送）、消息确认超时核账、DLQ 重放与管理页面、Redis/数据库库存与优惠券对账修复任务。
+- **支付与优惠券**：接入真实支付渠道与回调验签、退款/关单对账；优惠券核销、过期、折扣计算与用户券状态流转。
+- **结束与对账**：活动结束定时任务、Redis/数据库库存与订单对账、异常修复脚本；多实例下的调度与告警。
+- **限流与安全**：全局/活动级 QPS、IP/用户维度组合限流；生产环境关闭或保护 Knife4j、Actuator 与 RabbitMQ 管理台。
+- **观测与压测**：Prometheus 指标、链路追踪、P95/P99、真实故障注入、持续压测与瓶颈分析（连接池、Lua、日志、消费者并发）。
+- **交付与面试准备**：部署说明、项目复盘、简历描述与追问演练（详见 [docs/learning-guide.md](docs/learning-guide.md) 与 [docs/resume-project.md](docs/resume-project.md)）。
