@@ -68,15 +68,22 @@ public class RedisLuaScripts {
     }
 
     /**
-     * 执行单用户限流。
+     * 执行单用户滑动窗口限流。
      *
+     * @param userId       用户 ID
+     * @param limit        窗口内允许的最大请求数
+     * @param windowMillis 窗口长度（毫秒）
+     * @param member       本次请求的唯一成员标识
+     * @param ttlMillis    ZSET 过期时间（毫秒）
      * @return 1 放行；0 限流；-1 Redis 未返回结果
      */
-    public long executeRateLimit(Long userId, long windowEpochSecond, int limit, long ttlSeconds) {
+    public long executeRateLimit(Long userId, int limit, long windowMillis, String member, long ttlMillis) {
         Long result = redisTemplate.execute(rateLimitScript,
-                List.of(RedisKeys.rateLimitKey(userId, windowEpochSecond)),
+                List.of(RedisKeys.rateLimitKey(userId)),
                 String.valueOf(limit),
-                String.valueOf(ttlSeconds));
+                String.valueOf(windowMillis),
+                member,
+                String.valueOf(ttlMillis));
         return result == null ? -1L : result;
     }
 

@@ -77,19 +77,22 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics
   endpoint:
     health:
       show-details: always
   info:
     env:
       enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
 
 info:
   app:
     name: seckill-system
-    version: 0.3.0
-    stage: day3
+    version: 0.4.0
+    stage: day4
 
 seckill:
   jwt:
@@ -118,12 +121,13 @@ seckill:
     # 兜底扫描单批最多处理多少笔过期订单
     close-scan-batch-size: 100
   limiter:
-    # 单用户每自然秒最多发起的抢购请求数（固定窗口，Lua 原子实现）
+    # 单用户滑动窗口限流：任意连续 window 内最多发起 user-per-second 次抢购请求
     user-per-second: 5
+    window: 1s
 
 logging:
   level:
     root: info
-    com.example.seckill: debug
+    com.example.seckill: info
   pattern:
-    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [traceId:%X{traceId:-}] %logger{36} - %msg%n"

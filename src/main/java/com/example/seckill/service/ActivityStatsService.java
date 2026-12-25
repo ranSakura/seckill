@@ -59,18 +59,35 @@ public class ActivityStatsService {
             }
             redisUsers = redisTemplate.opsForSet().size(RedisKeys.usersKey(activityId));
         } catch (RuntimeException ex) {
+            // Redis 故障时统一置空 Redis 相关字段，不能让已读到的部分值造成“对账正常”的假象。
+            redisStock = null;
+            redisUsers = null;
             log.warn("读取 Redis 对账数据失败: activityId={}, message={}", activityId, ex.getMessage());
         }
 
+        long orderCount = countOrders(activityId, null);
+        long pendingCount = countOrders(activityId, OrderStatus.PENDING.getCode());
+        long paidCount = countOrders(activityId, OrderStatus.PAID.getCode());
+        long closedCount = countOrders(activityId, OrderStatus.CLOSED.getCode());
+        Integer totalStock = coupon.getTotalStock();
+        Integer dbStock = coupon.getAvailableStock();
+        boolean dbStockConsistent = totalStock != null && dbStock != null
+                && (long) dbStock + pendingCount + paidCount == totalStock;
+        Boolean redisStockConsistent = redisStock == null || dbStock == null
+                ? null
+                : redisStock == dbStock.longValue();
+
         return ActivityStatsVO.builder()
-                .totalStock(coupon.getTotalStock())
-                .dbStock(coupon.getAvailableStock())
+                .totalStock(totalStock)
+                .dbStock(dbStock)
                 .redisStock(redisStock)
                 .redisUsers(redisUsers)
-                .orderCount(countOrders(activityId, null))
-                .pendingCount(countOrders(activityId, OrderStatus.PENDING.getCode()))
-                .paidCount(countOrders(activityId, OrderStatus.PAID.getCode()))
-                .closedCount(countOrders(activityId, OrderStatus.CLOSED.getCode()))
+                .orderCount(orderCount)
+                .pendingCount(pendingCount)
+                .paidCount(paidCount)
+                .closedCount(closedCount)
+                .dbStockConsistent(dbStockConsistent)
+                .redisStockConsistent(redisStockConsistent)
                 .build();
     }
 

@@ -5,6 +5,7 @@ import com.example.seckill.common.ActivityStatus;
 import com.example.seckill.common.BizException;
 import com.example.seckill.common.ErrorCode;
 import com.example.seckill.dto.CreateActivityRequest;
+import com.example.seckill.dto.UpdateActivityRequest;
 import com.example.seckill.entity.Activity;
 import com.example.seckill.entity.SeckillCoupon;
 import com.example.seckill.mapper.ActivityMapper;
@@ -83,6 +84,85 @@ public class AdminActivityService {
 
         log.info("创建活动成功: activityId={}, couponId={}, totalStock={}",
                 activity.getId(), coupon.getId(), coupon.getTotalStock());
+        return assembler.toVO(activity, coupon, coupon.getAvailableStock());
+    }
+
+    /**
+     * 更新活动与优惠券基础信息。
+     *
+     * <p>数据库更新提交后删除活动详情缓存和空值缓存，下一次查询自然回源重建，避免先删缓存后更新数据库时
+     * 被并发读回填旧值。已发布活动不允许修改开始/结束时间；更新接口不修改库存。</p>
+     */
+    public ActivityVO updateActivity(Long activityId, UpdateActivityRequest request) {
+        if (activityId == null || activityId <= 0) {
+            throw new BizException(ErrorCode.PARAM_ERROR, "活动ID不合法");
+        }
+        Activity activity = activityMapper.selectById(activityId);
+        if (activity == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "活动不存在");
+        }
+        SeckillCoupon coupon = couponMapper.selectOne(
+                Wrappers.<SeckillCoupon>lambdaQuery().eq(SeckillCoupon::getActivityId, activityId));
+        if (coupon == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "活动优惠券不存在");
+        }
+        if (request.getStartTime() == null || request.getEndTime() == null) {
+            throw new BizException(ErrorCode.PARAM_ERROR, "活动开始时间和结束时间不能为空");
+        }
+        if (!request.getStartTime().isBefore(request.getEndTime())) {
+            throw new BizException(ErrorCode.PARAM_ERROR, "活动开始时间必须早于结束时间");
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        boolean ended = Objects.equals(activity.getStatus(), ActivityStatus.ENDED.getCode())
+                || (activity.getEndTime() != null && !activity.getEndTime().isAfter(now));
+        if (ended) {
+            throw new BizException(ErrorCode.ACTIVITY_ENDED, "活动已结束，无法修改");
+        }
+
+        boolean published = Objects.equals(activity.getStatus(), ActivityStatus.PUBLISHED.getCode());
+        boolean timeChanged = !Objects.equals(activity.getStartTime(), request.getStartTime())
+                || !Objects.equals(activity.getEndTime(), request.getEndTime());
+        if (published && timeChanged) {
+            // 已发布活动的库存 TTL 与延迟关单链路都以结束时间为依据，运行中改时间会破坏一致性。
+            throw new BizException(ErrorCode.CONFLICT, "已发布活动不能修改开始或结束时间");
+        }
+        if (!published && !request.getEndTime().isAfter(now)) {
+            throw new BizException(ErrorCode.PARAM_ERROR, "活动结束时间必须晚于当前时间");
+        }
+
+        activity.setTitle(request.getTitle().trim());
+        activity.setDescription(trimToNull(request.getDescription()));
+        activity.setStartTime(request.getStartTime());
+        activity.setEndTime(request.getEndTime());
+        activity.setUpdatedAt(now);
+
+        coupon.setName(request.getCouponName().trim());
+        coupon.setFaceValue(request.getFaceValue());
+        coupon.setPrice(request.getPrice());
+        coupon.setUpdatedAt(now);
+
+        // 只写入白名单字段：绝不能把读取时拿到的 available_stock 旧值写回，
+        // 否则会覆盖下单消费者并发扣减的库存；状态条件同时防止与发布操作竞争。
+        // 这里使用 Mapper 中显式的 UPDATE SQL，既避免全字段更新，也让“库存不在更新列中”可由代码审计。
+        transactionTemplate.executeWithoutResult(status -> {
+            int activityRows = activityMapper.updateEditableFields(activity);
+            if (activityRows != 1) {
+                throw new BizException(ErrorCode.CONFLICT, "活动状态已变更，请刷新后重试");
+            }
+            int couponRows = couponMapper.updateEditableFields(coupon);
+            if (couponRows != 1) {
+                throw new BizException(ErrorCode.SYSTEM_ERROR, "优惠券更新失败，请稍后重试");
+            }
+        });
+
+        try {
+            activityService.evictActivityCache(activityId);
+        } catch (RuntimeException ex) {
+            log.error("活动更新后清理缓存失败: activityId={}", activityId, ex);
+            throw new BizException(ErrorCode.SYSTEM_ERROR, "活动已更新，但缓存清理失败，请稍后重试");
+        }
+        log.info("更新活动成功: activityId={}, status={}", activityId, activity.getStatus());
         return assembler.toVO(activity, coupon, coupon.getAvailableStock());
     }
 

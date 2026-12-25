@@ -60,6 +60,13 @@ public class SeckillService {
         long result = redisLuaScripts.executeSeckill(activityId, userId, orderNo, ttlSeconds);
 
         if (result == 0L) {
+            // 活动校验与 Lua 预扣之间活动可能恰好结束。此时不能继续发消息，必须先补偿 Redis 预扣。
+            if (!LocalDateTime.now().isBefore(activity.getEndTime())) {
+                log.warn("Lua 预扣成功但活动已结束，执行补偿: activityId={}, userId={}, orderNo={}",
+                        activityId, userId, orderNo);
+                compensateBestEffort(activityId, userId, orderNo);
+                throw new BizException(ErrorCode.ACTIVITY_ENDED);
+            }
             return enqueue(activity, userId, orderNo, now);
         }
         if (result == 2L) {

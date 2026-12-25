@@ -27,4 +27,12 @@ public interface SeckillCouponMapper extends BaseMapper<SeckillCoupon> {
     @Update("UPDATE t_seckill_coupon SET available_stock = available_stock + 1 " +
             "WHERE id = #{couponId} AND activity_id = #{activityId} AND available_stock < total_stock")
     int increaseStock(@Param("couponId") Long couponId, @Param("activityId") Long activityId);
+
+    /**
+     * 管理端更新优惠券基础信息：只写名称、面额、价格等展示字段。
+     * 显式白名单保证并发下单扣减的 available_stock 不会被管理端更新覆盖。
+     */
+    @Update("UPDATE t_seckill_coupon SET name = #{name}, face_value = #{faceValue}, " +
+            "price = #{price}, updated_at = #{updatedAt} WHERE id = #{id}")
+    int updateEditableFields(SeckillCoupon coupon);
 }

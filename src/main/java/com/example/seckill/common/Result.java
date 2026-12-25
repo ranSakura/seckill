@@ -18,13 +18,16 @@ public class Result<T> {
     private String message;
     private T data;
     private long timestamp;
+    /** 请求链路追踪号，由 TraceIdFilter 写入 MDC 后由统一响应自动携带。 */
+    private String traceId;
 
     public static <T> Result<T> success(T data) {
-        return new Result<>(ErrorCode.SUCCESS.getCode(), ErrorCode.SUCCESS.getMessage(), data, System.currentTimeMillis());
+        return success(ErrorCode.SUCCESS.getMessage(), data);
     }
 
     public static <T> Result<T> success(String message, T data) {
-        return new Result<>(ErrorCode.SUCCESS.getCode(), message, data, System.currentTimeMillis());
+        return new Result<>(ErrorCode.SUCCESS.getCode(), message, data,
+                System.currentTimeMillis(), TraceContext.currentTraceId());
     }
 
     public static <T> Result<T> success() {
@@ -40,6 +43,6 @@ public class Result<T> {
     }
 
     public static <T> Result<T> fail(int code, String message) {
-        return new Result<>(code, message, null, System.currentTimeMillis());
+        return new Result<>(code, message, null, System.currentTimeMillis(), TraceContext.currentTraceId());
     }
 }

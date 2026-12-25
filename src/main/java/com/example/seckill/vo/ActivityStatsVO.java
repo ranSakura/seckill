@@ -39,4 +39,10 @@ public class ActivityStatsVO {
 
     @Schema(description = "已关闭订单数", example = "0")
     private Long closedCount;
+
+    @Schema(description = "数据库库存恒等式是否成立：totalStock == dbStock + pendingCount + paidCount", example = "true")
+    private Boolean dbStockConsistent;
+
+    @Schema(description = "Redis 库存是否等于数据库库存；Redis 不可用或未预热时为 null", example = "true")
+    private Boolean redisStockConsistent;
 }

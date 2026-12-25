@@ -50,8 +50,8 @@ public final class RedisKeys {
         return PREFIX + "seq:order:" + date;
     }
 
-    /** 用户固定窗口限流键：seckill:limit:user:{userId}:{epochSecond}。 */
-    public static String rateLimitKey(Long userId, long window) {
-        return PREFIX + "limit:user:" + userId + ":" + window;
+    /** 用户滑动窗口限流键：seckill:limit:user:{userId}，ZSET member 为请求唯一标识。 */
+    public static String rateLimitKey(Long userId) {
+        return PREFIX + "limit:user:" + userId;
     }
 }
