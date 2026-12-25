@@ -1,9 +1,9 @@
 # 学习手册：把 seckill 项目真正讲明白
 
 > 这份文档写给项目作者本人，目标不是背术语，而是能够回答三个问题：**我做了什么、为什么这样做、每一步在代码里如何落地**。
-> 建议配合 [README](../README.md)、[架构文档](architecture.md)、[接口文档](api.md) 和 [Day 3 验收报告](day3-report.md) 一起阅读；面试表达稿见 [resume-project.md](resume-project.md)。
+> 建议配合 [README](../README.md)、[架构文档](architecture.md)、[接口文档](api.md)、[Day 3 验收报告](day3-report.md)、[Day 4 验收报告](day4-report.md) 和 [后端基础知识](backend-fundamentals.md) 一起阅读；面试表达稿见 [resume-project.md](resume-project.md)。
 >
-> 项目按 Day 1 → Day 2 → Day 3 构建：Day 1 是登录与活动基础，Day 2 是秒杀主链路，Day 3 是支付、超时关单、补偿与死信处理。下面的“为什么”比“用了什么框架”更重要。
+> 项目按 Day 1 → Day 2 → Day 3 → Day 4 构建：Day 1 是登录与活动基础，Day 2 是秒杀主链路，Day 3 是支付、超时关单、补偿与死信处理，Day 4 是滑动窗口限流、缓存失效、统一异常与 traceId、统计一致性核对。下面的“为什么”比“用了什么框架”更重要。
 
 ## 1. 先用一张图建立整体印象
 
@@ -30,6 +30,8 @@
    │
    └── 兜底任务 ─→ 每 15 秒扫描过期未支付订单 → 走同一套关单逻辑
 ```
+
+Day 4 的 `TraceIdFilter` 包在整条链路最外层：请求进入时生成或透传 traceId，写入 MDC 与响应头；响应体 `Result` 和日志共享同一个值，便于把一次请求的多个步骤串起来。
 
 ### 1.1 三个存储，各管一件事
 
@@ -76,8 +78,8 @@
 
 - `db/init.sql`：建表、索引、初始管理员，以及 Day 3 的兼容性 `ALTER TABLE`。
 - `src/main/resources/lua/`：`seckill.lua`、`rollback.lua`、`rate_limit.lua`、`restore_stock.lua`。
-- `src/test/java/`：89 个 JUnit 5 测试。
-- `scripts/`：`day1-smoke-test.py`、`day2-acceptance-test.py`、`day3-acceptance-test.py`。
+- `src/test/java/`：111 个 JUnit 5 测试。
+- `scripts/`：`day1-smoke-test.py`、`day2-acceptance-test.py`、`day3-acceptance-test.py`、`day4-acceptance-test.py`、`consistency-check.sql`。
 
 ### 2.2 五张表各自在约束什么
 
@@ -263,21 +265,11 @@ return 0
 - **`users` 的 TTL 只在第一次创建时设置**：之后不刷新。这样资格不会因为不断有人访问而无限延长。映射 key 的 TTL 和它一致（活动结束 + 1 天，至少 60 秒），保证资格和映射的工作时间窗一致。
 - **为什么不在 Lua 里做限流？** 限流是独立脚本，先于业务执行；限流失败不应该改变库存。这样限流策略可以独立调整，也不用把业务脚本变得更复杂。
 
-### 4.3 限流：固定窗口与 fail-closed
+### 4.3 限流：Day 2 的固定窗口（Day 4 已升级）
 
-`rate_limit.lua` 以“用户 + 当前 Unix 秒”为 key 计数，每秒窗口，默认 5 次：
+Day 2 的初版用 `INCR` 按“用户 + 当前 Unix 秒”计数，每秒窗口、默认 5 次，Redis 异常时 fail-closed。它很直观，但有**固定窗口**问题：窗口边界（例如 0.9 秒和 1.1 秒）可能各放行 5 个请求，瞬时突发约两倍。Day 2 的验收也只断言“并发请求中至少出现一次 4290”，没有精确验证阈值。
 
-```lua
-local current = redis.call('INCR', KEYS[1])
-if current == 1 then
-    redis.call('EXPIRE', KEYS[1], 2)
-end
-if current > tonumber(ARGV[1]) then return 0 else return 1 end
-```
-
-- 技术上这是**固定窗口**限流，窗口边界可能出现约两倍突发（例如 0.9 秒和 1.1 秒各来 5 个请求）。如果需要严格速率，可以换成令牌桶或滑动窗口。
-- 限流器读取 Redis 失败时按 **fail-closed** 处理（直接拒绝，返回系统错误），而不是放行。这是保护系统的保守选择，也说明这个实现假设 Redis 是核心依赖。
-- 验收脚本只验证“并发请求中至少出现一次 4290”，并没有断言所有 5 次/秒以上的请求都被精确拒绝；更精确的限流正确性由 Lua 单测和设计约束说明。
+Day 4 已把 `rate_limit.lua` 升级为 **ZSET 滑动窗口**：使用 Redis 服务端 `TIME` 的毫秒时间，先清理窗口外成员，再按 `ZCARD` 判断，并在同一个 Lua 脚本内原子写入当前请求。当前实现、key 结构和 10 并发精确放行 5 个的验收结果见第 6.1 节；这里保留固定窗口的演进背景，提醒自己为什么不能停在“计数器 + EXPIRE”。
 
 ### 4.4 订单号生成
 
@@ -324,9 +316,9 @@ if current > tonumber(ARGV[1]) then return 0 else return 1 end
 
 ### 4.8 验证结果（Day 2）
 
-- 单元测试：54 个（截至 Day 2）；Day 3 合计 89 个。
+- 单元测试：Day 2 阶段 54 个；截至 Day 4 全量 111 个。
 - 验收：200 个用户并发抢 100 库存，最终成功 100、售罄 100；MySQL 订单 100 条、100 个不同用户，无负库存；Redis 与 DB 库存一致；Rabbit 死信队列无积压。
-- Day 2 验收脚本：47/47 通过（这是 Day 2 阶段记录，不代表 Day 3 后重新执行的结果）。
+- Day 2 验收脚本：47/47 通过（这是 Day 2 阶段记录；Day 3 的 30 秒支付超时会改变它“订单一直待支付”的假设，Day 4 后未再重跑）。
 
 ## 5. Day 3：支付、超时关单、补偿与死信
 
@@ -477,7 +469,140 @@ PAID 订单数 = 已发用户券数（每单一张）
 - 存在 DLQ 或补偿失败时，Redis 与 DB 的库存可能暂时偏离；
 - 并发支付和关单期间，读到的统计快照不是事务一致的。
 
-## 6. 失败路径矩阵
+## 6. Day 4：稳定性与工程化
+
+Day 4 的重点不是再加一个业务接口，而是让系统从“能跑”变成**可限流、可追踪、可核对、可解释**：
+
+- 把固定窗口限流换成真正的滑动窗口限流；
+- 给活动编辑补上“更新后删缓存”，并修掉一次全字段更新覆盖库存的真实并发缺陷；
+- 用 `traceId` 串起请求日志与响应体，统一参数校验和异常出口；
+- 让管理端统计明确指出“DB 库存恒等式”和“Redis/DB 库存是否一致”；
+- 把 Day 1–Day 3 的边界、竞态和过期场景再验证一遍，并补齐工程化细节。
+
+### 6.1 滑动窗口限流
+
+Day 2 的限流 key 是“用户 + 当前 Unix 秒”，窗口在整秒边界重置，所以 0.9 秒和 1.1 秒的请求可能分别放行 5 个，瞬时突发约两倍。这种固定窗口实现很短，但不符合“任意连续 1 秒最多 5 次”的直觉。
+
+Day 4 改为 **ZSET 滑动窗口**，核心在 `src/main/resources/lua/rate_limit.lua`：
+
+```lua
+local now = redis.call('TIME')
+local nowMicros = tonumber(now[1]) * 1000000 + tonumber(now[2])
+local windowStart = nowMicros - tonumber(ARGV[2]) * 1000
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', windowStart)
+
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+    return 0
+end
+
+redis.call('ZADD', KEYS[1], nowMicros, ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[4])
+return 1
+```
+
+读这段脚本时重点理解四件事：
+
+1. `KEYS[1]` 是 `seckill:limit:user:{userId}`，类型是 ZSET；score 是请求时间（微秒），member 是每次请求的 UUID。
+2. 窗口每次读取 Redis 服务端 `TIME` 来算，不依赖应用服务器本地时钟，避免多实例部署时时钟漂移。
+3. “清理窗口外记录 → 数 ZCARD → 判断 → 写入”是**同一段 Lua**，Redis 单线程原子执行，不存在两个请求同时看到 `ZCARD = 4` 然后都放行的竞态。
+4. 被拒绝的请求**不写入新 member**，不会挤占后续窗口的配额；ZSET 的过期时间设为窗口 + 1 秒缓冲，避免 key 永久残留。
+
+Java 侧依次是 `SeckillRateLimiter.tryAcquire()` → `RedisLuaScripts.executeRateLimit()` → 上述 Lua。`LimiterProperties` 的默认配置是每用户每秒 5 次、窗口 1 秒；Redis 不可用或脚本返回意外值时 **fail-closed**，直接返回系统错误，不能悄悄放行。限流发生在活动校验之前：好处是高频请求尽早被廉价拒绝，代价是访问不存在活动的请求也会占用配额。
+
+验收用 10 个并发请求验证精确阈值：5 个通过、5 个 `4290`，并检查 ZSET 成员数不超过 5。这个结果说明了“限流正确”，但**不**代表系统整体吞吐，因为这是单用户限流的并发正确性测试，不是压测。
+
+### 6.2 活动详情缓存与更新失效
+
+读取路径沿用 Day 1 的 Cache Aside：
+
+```text
+请求 → 先查 seckill:activity:{id}
+       命中有效缓存 → 直接转成 VO（但库存字段从 Redis 实时覆盖）
+       Redis 不可用 → 降级查 DB，并且本次不写缓存
+       未命中 → 查 DB
+                 不存在/DRAFT 活动 → 写空值缓存 seckill:activity:null:{id}，60 秒
+                 存在 → 写活动缓存，TTL = 10 分钟 + 0~120 秒随机抖动
+```
+
+几个容易忽略的点：
+
+- **空值缓存**用来挡住对不存在/草稿活动的重复穿透；如果后续活动被发布，发布流程会删掉这个空值 key。
+- **随机抖动**让同一批活动的 key 不会在同一秒同时过期。
+- 详情返回的库存不是缓存里的旧快照，而是从 `seckill:stock:{id}` 实时读出的；缓存里只保存活动描述、时间和价格等相对稳定的字段。
+- 命中缓存时**不会重置 TTL**，所以反复读取不会把缓存变成“永不过期”。Day 4 测试通过比较两次读取后的 TTL 确认了这一点。
+
+Day 4 新增管理端 `PUT /api/v1/admin/activities/{id}`（`UpdateActivityRequest`）。更新允许字段是标题、描述、时间、券名称、面值、价格；**不能改库存**。规则如下：
+
+- 草稿活动可改时间，但结束时间必须在未来；
+- 已发布活动改时间会被拒绝（`4090`），因为库存 key 的 TTL、延迟关单链路都以结束时间为依据，运行中改时间会破坏一致性；
+- 已结束活动不能编辑（`6002`）；
+- 编辑成功后调用 `ActivityService.evictActivityCache()` 删除活动缓存和空值缓存。
+
+为什么是“删除”而不是“写入新值”？删除更简单，下一次读取会重新走缓存加载路径，不容易构造出不一致的快照。代价是删除后的第一批请求可能回源数据库；对活动详情这种读远比写多的场景可以接受。
+
+这里还有一个真实的并发问题值得背下来：最初的编辑实现直接加载完整 `Activity` 和 `SeckillCoupon` 实体，改字段后调用 MyBatis-Plus 的 `updateById()`。这会生成更新所有非空字段的 SQL，把读取时拿到的 `available_stock` 旧值写回去。如果期间消费者刚好扣了库存，这次编辑就会**覆盖扣减，造成超卖**。最终改为 Mapper 中显式的白名单 SQL（`ActivityMapper.updateEditableFields()`、`SeckillCouponMapper.updateEditableFields()`），SQL 里根本没有库存列；活动更新还带 `WHERE id = ? AND status = ?`，防止和发布操作竞争。并发验收在编辑期间同时下单，看到 `dbStock` 与 `redisStock` 始终一致，说明修复生效。
+
+缓存删除失败时，数据库事务已经提交：接口返回 `5000` 并记录 ERROR 日志，但“数据已更新、缓存可能暂时是旧值直到 TTL 到期”是已知边界。更完善的做法是订阅 binlog、延迟双删或缓存删除重试队列。
+
+### 6.3 traceId、异常与参数校验
+
+`TraceIdFilter`（`config/TraceIdFilter.java`）在请求最外层执行：
+
+1. 读取 `X-Trace-Id` 请求头；不合法（必须匹配 `[A-Za-z0-9_-]{8,64}`）就生成 32 位十六进制 UUID；
+2. 写入 MDC 的 `traceId`、响应头 `X-Trace-Id`；
+3. `Result` 的静态工厂方法把当前 MDC 值填进响应体的 `traceId` 字段；
+4. 日志 pattern 带上 `[traceId:%X{traceId:-}]`；
+5. finally 中移除 MDC，避免线程池复用导致下一次请求拿到别人的 traceId。
+
+这样一次请求的响应体、响应头和日志可以使用同一个值，排查问题时用 `grep traceId` 就能串起来。注意：MDC 是**线程本地**的，HTTP 线程里的 traceId 不会自动传到 RabbitMQ 消费者或定时任务线程；本项目没有实现跨消息的全链路 trace 传播，这是可继续做的方向。
+
+异常统一由 `GlobalExceptionHandler` 转成 HTTP 200 + 业务码 + JSON。它覆盖业务异常、Bean Validation、方法参数校验、路径/查询参数类型错误、缺失参数、不支持的 Content-Type、404 静态资源、唯一键冲突、数据完整性异常和兜底 Exception；兜底只记 ERROR 日志，不把堆栈暴露给客户端。Day 4 给 Controller 加了 `@Validated` 与 `@Min/@Max/@Positive/@NotBlank` 等约束，所以非法分页、非法 ID 在进入 Service 之前就返回 `4001`，且响应同样带 `traceId`。
+
+可观测性方面，Actuator 暴露 `health`、`info`、`metrics`，健康检查包含 DB、Redis、RabbitMQ、磁盘等组件；`/actuator/info` 返回 `0.4.0 / day4`；`/actuator/metrics` 可以查看 `http.server.requests` 等指标。生产环境应将 Actuator 端点限制在内网或加鉴权，本项目目前为了方便验收直接暴露。
+
+### 6.4 管理端统计与一致性核对
+
+`GET /api/v1/admin/activities/{id}/stats` 原来只展示数字，Day 4 增加两个由服务端计算的一致性标记：
+
+- `dbStockConsistent = (totalStock == dbStock + pendingCount + paidCount)`；
+- `redisStockConsistent`：当 Redis 和 DB 库存都读取成功时，比较两者是否相等；Redis 读取失败时为 `null`，表示“无法判断”，不能当成一致。
+
+注意公式里只加待支付和已支付订单：已关闭订单在关单时已经把库存还回 `available_stock`，不能再算一次。`redisUsers` 是 `seckill:users` 集合的 `SCARD`，它表示“成功预扣过资格的用户数”；因为 Day 3 的产品规则是关单不恢复资格，这个数字不会随着关单变小。
+
+`scripts/consistency-check.sql` 是只读对账 SQL，DBA 可直接在 MySQL 运行，输出：
+
+- 每个活动的库存恒等式（`stock_identity`）和库存范围（`stock_range`）；
+- 活动/优惠券/订单之间的孤儿引用；
+- 同一用户同一活动是否有多条未关闭订单；
+- 同一订单是否发了多张用户券。
+
+它无法直接读取 Redis，因此只能核对 DB 侧恒等式与异常；Redis/DB 的库存一致性仍要看统计接口的 `redisStockConsistent` 或手工对比 `GET seckill:stock:{id}`。另外，多个 `SELECT COUNT(*)` 之间不是同一个事务快照，高并发瞬间可能看到暂时不一致，应在业务暂停或消费完成后再核对。
+
+### 6.5 边界与竞态
+
+Day 4 重点复核了这些边界：
+
+1. **活动结束瞬间下单**：`SeckillService` 在 Lua 预扣成功之后、发送 MQ 之前再次检查当前时间与活动结束时间；如果此时已结束，就调用 `rollback.lua` 补偿 Redis 预扣并返回 `6002`，不生成消息。它缩小了“校验通过后活动恰好结束”的窗口，但不能消灭所有边界；更晚的跨界请求仍会落到 Day 2/3 的兜底链路。
+2. **关单后支付**：`payOrder()` 行锁读取订单，状态不是 PENDING 或 `expireAt <= now` 就返回 `6004`；已支付返回幂等成功。
+3. **支付与关单并发**：两者都先锁订单行，再由 `payIfPending` / `closeIfUnpaid` 的 CAS 条件决定终态，只有一个能成功。
+4. **Redis 库存 key 过期/丢失**：用新用户抢购，Lua 返回库存未预热，Service 返回 `5000`，**不会回退去数据库扣库存**。这是 fail-closed；运维需要从 DB 重建 Redis 库存 key（项目目前没有自动修复入口）。
+5. **空值缓存与缓存删除**：请求不存在的活动会生成空值 key；发布或编辑后空值 key 被删除；再次读取要么命中新缓存，要么重新回源。
+6. **参数/输入异常**：非法分页、非法 ID、畸形 JSON、错误 Content-Type、未知路径都能得到统一 JSON 响应并带 traceId。
+
+### 6.6 工程化收尾与验证
+
+- 修复了全字段更新覆盖库存的缺陷：更新 SQL 使用白名单字段，不触碰 `available_stock`；
+- 业务日志级别从 DEBUG 调回 INFO，避免 MyBatis SQL 刷屏，同时保留 `traceId` pattern；
+- `pom.xml` 和 `application.yml` 的版本/阶段更新为 `0.4.0 / day4`；
+- 新增 `TraceIdFilterTest`、`ResultTraceIdTest`、`ActivityServiceTest`、`AdminActivityServiceTest`，并扩充限流、统计、秒杀结束竞态测试；
+- 单元测试从 89 个增至 **111 个**（Day 4 新增 22 个），全部通过；
+- 端到端 Day 4 脚本 59/59 通过；Day 3 回归 61/61、Day 1 回归 44/44 通过；一致性 SQL 覆盖 27 个活动，无异常；
+- 这一步没有做真正的全链路 trace、Prometheus 指标或持续压测，文档里明确写成后续方向。
+
+自测时如果能回答“为什么滑动窗口必须用 ZSET+Redis TIME”“为什么全字段更新会覆盖库存”“为什么统计的一致性字段在 Redis 不可用时是 null 而不是 true”，Day 4 就不只是背代码了。
+
+## 7. 失败路径矩阵
 
 | 场景 | 结果 | 谁负责收口 |
 | --- | --- | --- |
@@ -497,55 +622,75 @@ PAID 订单数 = 已发用户券数（每单一张）
 | 关单后 Redis 回补失败 | 数据库已关单，Redis 库存可能偏低；重试/ERROR 日志 | best-effort + 对账（尚未自动化） |
 | 非法 MQ 消息 | 直接 NACK 到 DLQ | 消费者 |
 | 重复关单/已支付收到关单消息 | CAS 更新 0 行，不重复回补 | `closeIfUnpaid` |
+| 单用户高频请求 | 返回 4290，不进入活动校验和 Lua 预扣 | 滑动窗口限流 + fail-closed |
+| 抢购校验后、Lua 执行前活动恰好结束 | Lua 预扣成功后再次检查，补偿 Redis 并返回 6002 | `SeckillService` 二次边界检查 |
+| 编辑活动时与下单消费者并发 | 白名单 SQL 不更新库存，另用状态条件防止与发布竞争 | `updateEditableFields` + CAS 状态条件 |
+| 编辑已发布活动的时间 | 返回 4090，不修改活动 | 编辑规则（库存 TTL / 延迟关单依赖结束时间） |
+| 更新后删除缓存失败 | 数据库已更新，返回 5000；旧缓存最多保留到 TTL 到期 | 数据库提交后删缓存 + 已知边界 |
+| Redis 库存 key 丢失/过期 | 新用户抢购返回 5000，不扣 DB 库存（fail-closed） | Lua 返回未预热 + 运维重建 key |
+| 参数校验失败/畸形 JSON/错误 Content-Type | 返回 4001 统一 JSON，响应带 traceId | `@Validated` + `GlobalExceptionHandler` |
+| 未知接口（已登录） | 返回 4040 统一 JSON | 无资源异常处理 |
+| Redis 统计读取失败 | 统计接口的 Redis 字段为 null，DB 统计仍返回 | `ActivityStatsService` 降级 |
 
-## 7. 测试与验收怎么读
+## 8. 测试与验收怎么读
 
-### 7.1 单元测试（89 个）
+### 8.1 单元测试（111 个）
 
 - Day 1：17 个。JWT、注册登录、Redis 健康检查。
 - Day 2：37 个。秒杀主流程、订单查询与创建、限流、订单号、下单消费者、统计。
 - Day 3：35 个。支付、关单、优惠券查询、关单消费者、延迟生产者、afterCommit 监听、兜底任务。
+- Day 4：22 个。滑动窗口、活动缓存命中/空值/失效、管理端编辑、traceId、异常处理、统计一致性、活动结束竞态。
 
 单元测试使用 Mockito，重点是分支、失败路径、幂等和事务/同步回调的注册逻辑；它们**不替代**真实 Redis/MySQL/RabbitMQ 的集成验证。真实的 Lua 原子性、队列参数、消费者重试和实际 SQL 精度由端到端脚本覆盖。
 
-### 7.2 验收脚本
+### 8.2 验收脚本
 
 | 脚本 | 检查数 | 覆盖内容 |
 | --- | --- | --- |
 | `scripts/day1-smoke-test.py` | 44 | 健康检查、注册登录、JWT、活动创建/发布、Redis 预热、权限 |
 | `scripts/day2-acceptance-test.py` | 47 | 200 用户并发抢 100 库存、订单查询、限流、幂等、Rabbit 队列、数据一致性 |
 | `scripts/day3-acceptance-test.py` | 61 | 支付发券幂等、延迟队列/关单、关单库存回补、资格保留、并发支付 vs 关单、DLQ 注入、统计 |
+| `scripts/day4-acceptance-test.py` | 59 | traceId/统一异常、滑动窗口限流、缓存命中与空值、更新失效、编辑与下单并发、活动结束边界、统计一致性 |
+| `scripts/consistency-check.sql` | 只读核对 | 库存恒等式、库存范围、孤儿记录、重复活动订单、重复发券 |
 
-验收脚本本身也在仓库里，能作为集成测试复现证据。注意 Day 3 默认 30 秒支付时限会改变 Day 2 脚本对“订单一直 PENDING”的假设；复跑 Day 2 脚本时需要调整支付超时或把它当历史记录。
+验收脚本本身也在仓库里，能作为集成测试复现证据。注意 Day 3 默认 30 秒支付时限会改变 Day 2 脚本对“订单一直 PENDING”的假设；复跑 Day 2 脚本时需要调整支付超时或把它当历史记录。Day 4 脚本会创建测试活动与用户，默认约 18 秒完成一次；重复运行会累积测试数据，需要时可用一致性 SQL 核对。
 
-### 7.3 如何复现
+### 8.3 如何复现
 
 ```powershell
 docker compose up -d
-Get-Content .\db\init.sql -Raw | docker compose exec -T mysql mysql -uroot -proot123
+# 初始化/升级数据库（Windows PowerShell）
+cmd /c "docker compose exec -T mysql mysql -uroot -proot123 --default-character-set=utf8mb4 < db\init.sql"
 .\mvnw.cmd test
 .\mvnw.cmd spring-boot:run
-# 另一个终端
+# 另一个终端：按需跑回归与 Day 4 验收
+python -X utf8 scripts/day1-smoke-test.py
 python -X utf8 scripts/day3-acceptance-test.py
+python -X utf8 scripts/day4-acceptance-test.py
+# 只读对账
+cmd /c "docker compose exec -T mysql mysql -uroot -proot123 --default-character-set=utf8mb4 --table seckill < scripts\consistency-check.sql"
 ```
 
-如果电脑上 `java` 不在 PATH，先设置 `JAVA_HOME` 到 JDK 17，再运行 Maven Wrapper。
+如果电脑上 `java` 不在 PATH，先设置 `JAVA_HOME` 到 JDK 17，再运行 Maven Wrapper。Day 4 脚本默认运行时长为十几秒，且会创建测试活动与用户；Day 3 脚本需要约 30 秒的支付超时等待。
 
-## 8. 推荐读代码顺序
+## 9. 推荐读代码顺序
 
-不要从 60 多个文件里随机读，按下面的顺序读，每一步都带着“三问”：
+不要从几十个文件里随机读，按下面的顺序读，每一步都带着“三问”：
 
-1. `docs/learning-guide.md`（本文件）、`docs/architecture.md`、`docs/api.md`：先有地图。
-2. `db/init.sql`：了解世界由哪些表和约束构成。
-3. `common/Result.java`、`common/ErrorCode.java`、`security/*`：理解统一协议和身份。
-4. `service/ActivityService.java`、`service/AdminActivityService.java`：活动与缓存。
-5. `service/SeckillService.java`、`resources/lua/seckill.lua`、`util/RedisKeys.java`：秒杀入口。
+以下 Java 路径默认位于 `src/main/java/com/example/seckill/`，资源路径和测试路径单独写出。
+
+1. 先读 `docs/backend-fundamentals.md`（后端基础薄弱时）、`docs/learning-guide.md`（本文件）、`docs/architecture.md`、`docs/api.md`、`docs/day4-report.md`：先有地图和验收证据。
+2. `db/init.sql`、`scripts/consistency-check.sql`：了解世界由哪些表、约束和一致性核对构成。
+3. `common/Result.java`、`common/ErrorCode.java`、`common/TraceContext.java`、`config/TraceIdFilter.java`、`config/GlobalExceptionHandler.java`、`security/*`：统一协议、traceId、异常与身份。
+4. `service/ActivityService.java`、`service/AdminActivityService.java`、`dto/UpdateActivityRequest.java`、`config/CacheProperties.java`：活动与缓存；重点看更新时为什么删除缓存、为什么用白名单 SQL。
+5. `service/SeckillService.java`、`service/SeckillRateLimiter.java`、`service/RedisLuaScripts.java`、`util/RedisKeys.java`、`config/RedisConfig.java`、`config/LimiterProperties.java`、`src/main/resources/lua/seckill.lua`、`src/main/resources/lua/rate_limit.lua`：秒杀入口与滑动窗口限流。
 6. `mq/RabbitConfig.java`、`mq/OrderMessageProducer.java`、`mq/OrderMessageConsumer.java`、`service/OrderCreationService.java`：异步落库。
-7. `mq/OrderCloseAfterCommitListener.java`、`mq/OrderCloseMessageProducer.java`、`mq/OrderCloseMessageConsumer.java`、`service/OrderCloseService.java`、`resources/lua/restore_stock.lua`、`task/OrderTimeoutFallbackTask.java`：关单闭环。
+7. `mq/OrderCloseAfterCommitListener.java`、`mq/OrderCloseMessageProducer.java`、`mq/OrderCloseMessageConsumer.java`、`service/OrderCloseService.java`、`src/main/resources/lua/restore_stock.lua`、`task/OrderTimeoutFallbackTask.java`：关单闭环。
 8. `service/OrderPaymentService.java`、`service/UserCouponQueryService.java`、`controller/OrderController.java`：支付和券。
-9. 最后读 `src/test/java` 和 `scripts/day3-acceptance-test.py`：看每个保护点是被怎样验证的。
+9. `service/ActivityStatsService.java`、`vo/ActivityStatsVO.java`、`controller/AdminStatsController.java`：统计与两个一致性字段；再看 `application.yml` 的 Actuator 与日志配置。
+10. 最后读 `src/test/java` 和 `scripts/day1-smoke-test.py`、`day3-acceptance-test.py`、`day4-acceptance-test.py`：看每个保护点是被怎样验证的。
 
-## 9. 自测题（能用自己的话答出来才算懂）
+## 10. 自测题（能用自己的话答出来才算懂）
 
 1. 为什么重复请求在库存为 0 时仍然能拿到原订单号？
 2. Redis Lua 的 0/1/2/3 四个返回值分别代表什么？如果库存 key 不存在但用户已在资格集合中，返回什么？为什么？
@@ -562,19 +707,27 @@ python -X utf8 scripts/day3-acceptance-test.py
 13. `DATETIME` 精度问题为什么会造成 12 秒的关单延迟？修复是哪一类改动？
 14. 如果 Redis 里没有 `seckill:users`，但 MySQL 里已有该用户订单，会发生什么？谁能兜住？
 15. 如果面试官问“这个项目能支持多少 QPS”，你应当怎么诚实回答？
+16. 固定窗口限流为什么会漏掉边界上的突发？ZSET 滑动窗口为什么必须配合 Redis `TIME` 和 Lua？
+17. 管理端编辑活动时为什么不能“查出来改字段再 `updateById`”？白名单 SQL 防的是哪类并发缺陷？
+18. traceId 是如何从请求头进入响应头和响应体的？为什么 MDC 必须在 finally 清理？它为什么不会自动传到 MQ 消费线程？
+19. 参数校验失败、畸形 JSON、不支持的 Content-Type、未知路径分别由哪段代码转成统一响应？
+20. 统计接口的 `dbStockConsistent` 和 `redisStockConsistent` 怎么计算？为什么 Redis 不可用时后者是 null？
+21. 活动结束瞬间下单为什么要在 Lua 成功后再查一次时间？如果 Redis 库存 key 丢失，为什么返回 5000 而不是直接查 DB 补库存？
+22. Day 4 新增的 22 个测试里，挑一个你觉得最能体现“工程思维”的，说明它保护了什么失败路径。
 
 参考答案不在文末单独给出，而是分布在对应章节里；能用自己的话复述，就是理解的标志。
 
-## 10. 可以继续做的扩展练习
+## 11. 可以继续做的扩展练习
 
 - **Outbox / 本地消息表**：解决订单事务与 MQ 发送之间的原子性，替代“确认超时后补偿”的窗口。
-- **对账任务**：定时扫描 Redis/MySQL 的库存、资格、订单、优惠券差异并告警或修复。
+- **自动对账与修复**：把 Day 4 的只读 SQL 变成定时任务，自动扫描 Redis/MySQL 的库存、资格、订单、优惠券差异并告警或修复（包括 Redis 库存 key 丢失时的安全重建）。
 - **真实支付**：接入沙箱支付、验签、回调幂等、退款、支付超时关闭与券退回。
 - **优惠券生命周期**：核销、过期、状态流转、并发核销。
-- **可靠消息治理**：DLQ 重放控制台、失败消息查询、告警、指标（Prometheus）。
-- **更强限流**：令牌桶/滑动窗口，精确的限流并发测试。
+- **可靠消息治理**：DLQ 重放控制台、失败消息查询、告警、Prometheus 指标。
+- **更强限流**：在滑动窗口之外增加活动级/IP 级限流、令牌桶或网关限流；本项目当前只做了用户维度。
 - **性能测试**：JMeter/wrk 压测入口 QPS、P99、瓶颈定位，而不是把 200 并发正确性测试当压测。
-- **集成测试**：Testcontainers 自动拉起 MySQL/Redis/RabbitMQ，覆盖 Lua 与队列参数。
-- **可观测性**：为秒杀、落库、关单、补偿增加 traceId 和指标。
+- **集成测试**：Testcontainers 自动拉起 MySQL/Redis/RabbitMQ，覆盖 Lua 与队列参数；目前验收脚本是手工启动服务后的集成验证。
+- **全链路可观测性**：把 traceId 传播到 RabbitMQ 消息、消费者和定时任务线程，接入 OpenTelemetry、Prometheus 和日志聚合；目前 traceId 只覆盖 HTTP 入口，Actuator 的 metrics 也还没有接 Prometheus。
+- **缓存一致性增强**：缓存删除失败时重试、延迟双删、基于 binlog 的缓存失效订阅。
 
 > 最后提醒：面试中最有说服力的不是“我用了 Redis、RabbitMQ”，而是你能说清楚**每个组件的边界、哪里会不一致、失败了谁收口**。这份手册和验收报告里的失败复盘，正是这个项目最值钱的部分。

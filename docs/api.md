@@ -1,4 +1,4 @@
-# 接口文档（Day 1–Day 3）
+# 接口文档（Day 1–Day 4）
 
 Base URL：`http://localhost:8080`
 
@@ -15,7 +15,8 @@ Base URL：`http://localhost:8080`
   "code": 0,
   "message": "success",
   "data": {},
-  "timestamp": 1798000000000
+  "timestamp": 1798000000000,
+  "traceId": "7b2f4c1a9d3e4f6a8b0c2d4e6f8a0b1c"
 }
 ```
 
@@ -25,10 +26,17 @@ Base URL：`http://localhost:8080`
 | `message` | string | 成功时为 `success`；失败时为具体提示或错误码默认文案 |
 | `data` | any | 业务数据；失败时为 `null` |
 | `timestamp` | long | 服务端毫秒时间戳 |
+| `traceId` | string | 本次请求的追踪 ID；成功与失败响应均包含，便于和日志关联 |
 
 > **HTTP 状态码约定**：可预期的业务失败（参数错误、未登录、无权限、资源不存在、冲突等）由全局异常处理器或拦截器写出 JSON，**HTTP 状态码统一为 200**，客户端必须读取 `code` 判断结果。框架级故障（如连接被拒绝、进程未启动）不在该约定内。
 
-### 1.2 认证
+### 1.2 traceId
+
+- 每个 HTTP 请求都经过 `TraceIdFilter`。客户端可传 `X-Trace-Id` 请求头（建议 8–64 位字母、数字、下划线或短横线）；不合法或未传时服务端自动生成 32 位十六进制 ID。
+- 响应头 `X-Trace-Id` 返回最终使用的 traceId，响应体顶层 `traceId` 字段与之相同。
+- 服务端日志格式包含 `traceId`，排查一次请求的完整处理链路时可直接搜索该值；响应体、响应头、日志三者可互相对应。
+
+### 1.3 认证
 
 - 请求头：`Authorization: Bearer <token>`（`Bearer` 大小写不敏感）
 - Token 由登录接口返回，JWT 使用 HS256，默认有效期 24 小时。
@@ -39,19 +47,21 @@ Base URL：`http://localhost:8080`
 | 公开 | `POST /api/v1/auth/register`、`POST /api/v1/auth/login` | 注册、登录 |
 | 公开 | `GET /api/v1/activities`、`GET /api/v1/activities/{id}` | 活动列表、详情 |
 | 需要登录 | 其他 `/api/v1/**` | 当前包括 `GET /api/v1/auth/me`、抢购下单、订单查询、我的订单、模拟支付、我的优惠券 |
-| 需要 ADMIN | `/api/v1/admin/**` | 当前包括活动创建、发布、活动库存与订单统计 |
+| 需要 ADMIN | `/api/v1/admin/**` | 当前包括活动创建、编辑、发布、活动库存与订单统计 |
 
 无 Token / Token 无效返回 `4010`；普通用户访问管理端返回 `4030`。公开接口即使携带无效的 `Authorization` 头也不会被拦截器拒绝。
 
-### 1.3 时间格式
+### 1.4 时间格式
 
 - 日期时间：`yyyy-MM-dd HH:mm:ss`，按 `Asia/Shanghai` 解释，例如 `2026-12-25 10:00:00`。
 - 请求中的时间格式错误返回 `4001`。
 
-### 1.4 请求约定
+### 1.5 请求约定
 
 - 请求体和响应体均为 `application/json`，UTF-8。
 - 所有金额字段单位为“元”，最多两位小数。
+- Controller 已启用参数校验（`@Validated` 与字段约束）。缺少参数、分页越界、路径 ID 非正、内容类型不支持、JSON 无法解析等均统一返回 `4001`，不会裸抛 Spring 默认错误页；请求校验失败同样带 `traceId`。
+- 限流是对单用户生效的：同一用户 1 秒滑动窗口内最多 5 次抢购请求，超过返回 `4290`；限流依赖 Redis，Redis 出错时 fail-closed 返回 `5000`。具体规则见 5.9 节。
 
 ## 2. 认证模块
 
@@ -342,7 +352,52 @@ curl http://localhost:8080/api/v1/auth/me \
 
 > 一致性说明：数据库与 Redis 之间没有分布式事务。上面的补偿能覆盖大部分普通异常，但进程崩溃、Redis 响应丢失或补偿本身失败时，可能出现“活动已发布但库存未预热/已被预热的库存与状态不一致”。日志会标记需要人工检查；后续迭代考虑本地消息表、重试任务或对账修复。详细分析见 [architecture.md](architecture.md)。
 
-## 5. 秒杀、订单与支付（Day 2–Day 3）
+### 4.3 编辑活动（Day 4）
+
+`PUT /api/v1/admin/activities/{id}`
+
+请求体字段与创建接口相同，但**不能修改库存**：没有 `totalStock` 字段，更新 SQL 也不会写 `available_stock` / `total_stock`。
+
+```json
+{
+  "title": "双十二秒杀专场（更新）",
+  "description": "每日 10:00 限量开抢",
+  "startTime": "2026-12-25 10:00:00",
+  "endTime": "2026-12-25 12:00:00",
+  "couponName": "满 100 减 20 优惠券",
+  "faceValue": 20.00,
+  "price": 0.00
+}
+```
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `title` | 是 | 不超过 100 字符，首尾空白会被去除 |
+| `description` | 否 | 不超过 500 字符；空白字符串按 `null` 处理 |
+| `startTime` / `endTime` | 是 | `yyyy-MM-dd HH:mm:ss`；`endTime > startTime` |
+| `couponName` | 是 | 不超过 100 字符 |
+| `faceValue` | 是 | ≥ 0.01，最多 8 位整数、2 位小数 |
+| `price` | 是 | ≥ 0，最多 8 位整数、2 位小数 |
+
+行为：
+
+- 仅活动状态为草稿或已发布时可编辑；已结束活动返回 `6002`“活动已结束，无法修改”。
+- 草稿可以修改开始/结束时间，但新 `endTime` 必须晚于当前时间；已发布活动不能修改开始/结束时间，尝试修改返回 `4090`“已发布活动不能修改开始或结束时间”。
+- 活动与优惠券在同一个数据库事务中按字段白名单更新；库存字段不参与更新，不会覆盖并发订单对 `available_stock` 的扣减。
+- 数据库提交成功后，删除 `seckill:activity:{id}` 与 `seckill:null:activity:{id}` 两个缓存键，下一次公开详情请求重建缓存。缓存删除失败时返回 `5000`“活动已更新，但缓存清理失败，请稍后重试”；此时数据库已经更新，客户端应重试编辑或等待缓存 TTL 过期。
+- 成功响应 `data` 为更新后的 `ActivityVO`（`availableStock` 来自优惠券数据库当前值）。
+
+| 场景 | code | message 示例 |
+| --- | --- | --- |
+| 参数不合法 / 时间关系错误 | 4001 | `活动结束时间必须晚于当前时间` |
+| 活动或优惠券不存在 | 4040 | `活动不存在` / `活动优惠券不存在` |
+| 活动已结束（状态 2 或已过结束时间） | 6002 | `活动已结束，无法修改` |
+| 已发布活动修改时间 | 4090 | `已发布活动不能修改开始或结束时间` |
+| 并发修改导致活动更新落空 | 4090 | `活动状态已变更，请刷新后重试` |
+| 优惠券更新失败 | 5000 | `优惠券更新失败，请稍后重试` |
+| 更新成功但删除缓存失败 | 5000 | `活动已更新，但缓存清理失败，请稍后重试` |
+
+## 5. 秒杀、订单与支付（Day 2–Day 4）
 
 > 秒杀下单是异步流程：`POST /api/v1/seckill/{activityId}/orders` 返回的 `QUEUED` 仅表示 Redis 预扣成功、消息已发出，此时订单尚未写入数据库。后台消费者完成库存 CAS 与订单插入后，单条订单查询会返回 `PENDING`。订单落库后，支付接口可将其从 `PENDING` 转为 `PAID`，超时关单可将其转为 `CLOSED`；状态取值见 5.2 节。
 
@@ -391,7 +446,7 @@ curl http://localhost:8080/api/v1/auth/me \
 | 4001 | 活动ID不合法 | `activityId` 小于等于 0 |
 | 4010 | 未登录或登录已失效 | 未携带有效 Token |
 | 4040 | 活动不存在 | 活动不存在、是草稿或未发布 |
-| 4290 | 请求过于频繁，请稍后重试 | 同一用户在同一自然秒内的抢购请求超过 5 次 |
+| 4290 | 请求过于频繁，请稍后重试 | 同一用户 1 秒滑动窗口内的抢购请求超过 5 次 |
 | 6001 | 活动未开始 | 当前时间早于活动开始时间 |
 | 6002 | 活动已结束 | 活动状态为已结束，或当前时间已达到结束时间 |
 | 6003 | 优惠券已抢光 | Redis 库存为 0 |
@@ -401,11 +456,12 @@ curl http://localhost:8080/api/v1/auth/me \
 
 处理流程与语义：
 
-1. 先按登录用户执行每秒 5 次的固定窗口限流；任意一次 Redis 限流失败都会 fail-closed，返回 `5000`，不会降级放行。
+1. 先按登录用户执行 1 秒滑动窗口限流（默认最多 5 次，Redis `TIME` + ZSET + Lua 原子执行）；Redis 限流失败会 fail-closed 返回 `5000`，不会降级放行。第 6 次请求在窗口内返回 `4290`。
 2. 校验活动存在、已发布、处于开始/结束时间窗口内；再执行 `seckill.lua`，原子完成“库存校验、一人一单校验、库存预扣、记录已购用户、写入 `userId → orderNo` 映射”。
-3. 预扣成功后生成订单消息，发送到 RabbitMQ 并等待 publisher confirm（默认最多 5 秒）；发送失败或超时会调用 `rollback.lua` 归还库存并删除排队快照。
-4. 返回 `QUEUED` 后，客户端应通过单条订单查询轮询结果。重复请求不会进入 Lua 扣库存分支，而是直接返回已存在的订单号。
-5. 订单最终是否成功以数据库订单和订单查询结果为准；`QUEUED` 不是订单已创建。
+3. 预扣成功后立即再次检查活动结束时间：如果在“前置校验”和“Lua 执行”之间刚好到达结束时间，调用 `rollback.lua` 补偿并返回 `6002`，避免活动结束后仍受理订单。
+4. 生成订单消息，发送到 RabbitMQ 并等待 publisher confirm（默认最多 5 秒）；发送失败或超时会调用 `rollback.lua` 归还库存并删除排队快照。
+5. 返回 `QUEUED` 后，客户端应通过单条订单查询轮询结果。重复请求不会进入 Lua 扣库存分支，而是直接返回已存在的订单号。
+6. 订单最终是否成功以数据库订单和订单查询结果为准；`QUEUED` 不是订单已创建。
 
 ### 5.2 查询单条订单
 
@@ -512,7 +568,7 @@ curl http://localhost:8080/api/v1/auth/me \
 
 `GET /api/v1/admin/activities/{id}/stats` · 需要 ADMIN
 
-返回活动总库存、数据库剩余库存、Redis 库存与已购用户数，以及各状态订单数量；用于 Day 2–Day 3 对账验收和调试。
+返回活动总库存、数据库剩余库存、Redis 库存与已购用户数、各状态订单数量以及 Day 4 新增的一致性比较字段；用于对账验收和调试。
 
 ```json
 {
@@ -526,9 +582,12 @@ curl http://localhost:8080/api/v1/auth/me \
     "orderCount": 100,
     "pendingCount": 100,
     "paidCount": 0,
-    "closedCount": 0
+    "closedCount": 0,
+    "dbStockConsistent": true,
+    "redisStockConsistent": true
   },
-  "timestamp": 1798000000000
+  "timestamp": 1798000000000,
+  "traceId": "7b2f4c1a9d3e4f6a8b0c2d4e6f8a0b1c"
 }
 ```
 
@@ -540,8 +599,10 @@ curl http://localhost:8080/api/v1/auth/me \
 | `redisUsers` | `seckill:users:{id}` 的 SCARD；Redis 不可用时为 `null` |
 | `orderCount` | 该活动全部已落库订单数 |
 | `pendingCount` / `paidCount` / `closedCount` | 状态为 0 / 1 / 2 的订单数 |
+| `dbStockConsistent` | 读取时刻的数据库库存恒等式：`totalStock == dbStock + pendingCount + paidCount`；关闭订单（status=2）不计入，因为其库存已回补 |
+| `redisStockConsistent` | 读取时刻 Redis 库存与 DB 可用库存是否相等；`redisStock` 或 `dbStock` 为 `null` 时该字段为 `null` |
 
-说明：数据库计数与 Redis 库存是多次独立读取，不是同一个事务快照；该接口用于对账与演示，不应当作为强一致依据。错误码：`4001` 活动 ID 不合法；`4010` 未登录；`4030` 非管理员；`4040` 活动或优惠券不存在。
+说明：数据库计数与 Redis 库存是多次独立读取，不是同一个事务快照；`dbStockConsistent` / `redisStockConsistent` 只代表读取时刻的比较结果，并发写入时可能短暂为 `false`，该接口用于对账与演示，不应当作为强一致依据。Redis 读取异常时，`redisStock` 与 `redisUsers` 均返回 `null`。错误码：`4001` 活动 ID 不合法；`4010` 未登录；`4030` 非管理员；`4040` 活动或优惠券不存在。
 
 ### 5.5 异步订单消息与 RabbitMQ 拓扑
 
@@ -624,6 +685,15 @@ RabbitMQ 拓扑：
 - **失败处理**：数据库关单与库存回补在同一事务，失败回滚；消费端本地重试耗尽或消息非法进入统一 DLQ；Redis 库存回补在数据库提交后执行，失败会重试并记录 ERROR，不回滚已提交的数据库关单。
 - 修改 `pay-timeout` 后需删除旧延迟队列并重启（避免队列参数不一致）；详见 README 已知限制与 [architecture.md](architecture.md)。
 
+### 5.9 滑动窗口限流与边界行为（Day 4）
+
+- **滑动窗口**：每个用户一个 ZSET `seckill:limit:user:{userId}`，成员为唯一请求 ID，score 为 Redis `TIME` 的毫秒时间戳。Lua 在服务端清理 1 秒窗口之前的成员，`ZCARD` 未达到 5 时写入当前请求并延长 TTL；达到 5 时返回拒绝（`4290`），不会写入成员。默认参数来自 `seckill.limiter.user-per-second: 5` 与 `window: 1s`。
+- **原子性与失败策略**：清理、计数、写入在同一个 Lua 脚本内执行；Redis 限流调用异常或返回非预期值时 fail-closed 返回 `5000`，不降级放行。限流只针对单用户，不做活动级、全局或 IP 级限制。
+- **库存 Key 缺失**：活动已发布但 `seckill:stock:{id}` 丢失或格式非法时，预扣 Lua 返回未预热状态，接口返回 `5000`“活动库存未预热，请稍后重试”，不会降级到数据库抢购，避免绕过 Redis 原子预扣导致超卖。
+- **活动结束竞态**：时间校验在 Lua 之前，Lua 成功后还会再次检查活动结束时间；若在两步之间活动刚好结束，则回滚本次 Redis 预扣并返回 `6002`。
+- **统计一致性**：见 5.4 节；DB 恒等式可用 `scripts/consistency-check.sql` 离线复核，Redis 侧需通过 stats 或验收脚本在稳定时刻比较。
+- **日志与指标**：traceId 规则见 1.2 节；健康检查、应用信息与指标见第 8 节。
+
 ## 6. 调用示例
 
 以下以 Linux/macOS/Git Bash 的 `curl` 为例（需要 `jq` 提取 Token；没有 `jq` 时可手工复制响应中的 Token）：
@@ -687,11 +757,22 @@ curl -s -X POST "$BASE/api/v1/orders/<orderNo>/pay" \
 # 13) 查询我的优惠券（支付成功后应看到一张未使用券）
 curl -s "$BASE/api/v1/users/me/coupons?page=1&size=10" \
   -H "Authorization: Bearer $TOKEN"
+
+# 14) 管理员编辑活动（Day 4；不修改库存，成功后活动缓存失效）
+curl -s -X PUT "$BASE/api/v1/admin/activities/1" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"双十二秒杀专场（更新）","description":"每日 10:00 限量开抢","startTime":"2026-12-25 10:00:00","endTime":"2026-12-25 12:00:00","couponName":"满 100 减 20 优惠券","faceValue":20.00,"price":0.00}'
+
+# 15) 指定 traceId 发起请求（响应头和响应体应返回同一个值）
+curl -s -H "X-Trace-Id: demo-trace-0001" "$BASE/api/v1/activities/1"
 ```
 
-> 要让上面的抢购示例成功，活动必须处于可抢购窗口内。第 5 步示例中的日期是固定示例值；实际演示时请把 `startTime` 设为当前时间之前、`endTime` 设为当前时间之后，或使用已经存在的进行中活动。重复执行第 8 步会返回 `code=0` 和同一 `orderNo`，可用于验证幂等；同一用户每秒超过 5 次请求会返回 `4290`。
+> 要让上面的抢购示例成功，活动必须处于可抢购窗口内。第 5 步示例中的日期是固定示例值；实际演示时请把 `startTime` 设为当前时间之前、`endTime` 设为当前时间之后，或使用已经存在的进行中活动。重复执行第 8 步会返回 `code=0` 和同一 `orderNo`，可用于验证幂等；同一用户 1 秒滑动窗口内超过 5 次请求会返回 `4290`。
 >
 > Day 3 演示默认 `pay-timeout=30s`：订单在 30 秒内未支付会经延迟队列（兜底扫描约 15 秒周期）自动关闭，库存回补但购买资格保留。想留足支付时间，可设置 `ORDER_PAY_TIMEOUT=30m` 后删除旧延迟队列并重启应用。
+>
+> Day 4 的更新/统计示例假定活动仍为草稿或已发布；已发布活动不能通过编辑接口修改开始/结束时间。活动编辑重试前可先刷新缓存或等待 TTL。
 
 PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并显式设置 `-ContentType 'application/json; charset=utf-8'`，避免 PowerShell 对引号与 JSON 的转义差异。
 
@@ -700,15 +781,15 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 | code | 名称 | 含义 | 典型触发场景 |
 | --- | --- | --- | --- |
 | 0 | SUCCESS | 成功 | 正常响应；重复抢购也返回 0 与同一订单号 |
-| 4001 | PARAM_ERROR | 参数校验失败 / 登录用户名或密码错误 | 注册登录校验、活动入参、抢购活动 ID 不合法、订单分页参数越界 |
+| 4001 | PARAM_ERROR | 参数校验失败 / 登录用户名或密码错误 | 注册登录校验、活动入参、抢购活动 ID 不合法、订单分页参数越界、Controller 参数校验失败、不支持的 Content-Type |
 | 4010 | UNAUTHORIZED | 未登录、Token 过期或无效 | 所有需要登录的接口 |
 | 4030 | FORBIDDEN | 无权限 / 账号禁用 | 普通用户访问管理端接口 |
 | 4040 | NOT_FOUND | 资源不存在 | 活动不存在/未发布、订单不存在或不属于当前用户、统计活动/优惠券不存在 |
-| 4090 | CONFLICT | 请求冲突、重复提交 | 重复用户名、重复发布活动；重复抢购走幂等成功，不返回冲突 |
-| 4290 | TOO_MANY_REQUESTS | 请求过于频繁 | 单用户同一自然秒内抢购请求超过 5 次 |
-| 5000 | SYSTEM_ERROR | 系统异常 | 发布预热失败、Redis 限流/回滚异常、库存未预热、消息发送失败、订单查询 Redis 异常等 |
+| 4090 | CONFLICT | 请求冲突、重复提交 | 重复用户名、重复发布活动、已发布活动修改开始/结束时间、并发编辑更新落空；重复抢购走幂等成功，不返回冲突 |
+| 4290 | TOO_MANY_REQUESTS | 请求过于频繁 | 单用户 1 秒滑动窗口内抢购请求超过 5 次 |
+| 5000 | SYSTEM_ERROR | 系统异常 | 发布预热失败、Redis 限流/回滚异常、库存未预热、消息发送失败、订单查询 Redis 异常、活动更新后缓存清理失败等 |
 | 6001 | ACTIVITY_NOT_STARTED | 活动未开始 | 抢购接口：当前时间早于活动开始时间 |
-| 6002 | ACTIVITY_ENDED | 活动已结束 | 抢购接口：活动已结束或达到结束时间；发布校验 |
+| 6002 | ACTIVITY_ENDED | 活动已结束 | 抢购接口：活动已结束、达到结束时间或在预扣与发送之间的边界检查中发现结束；发布与编辑校验 |
 | 6003 | STOCK_EMPTY | 优惠券已抢光 | 抢购接口：Redis 库存不足；消费端数据库 CAS 不足会走补偿路径，不直接返回给抢购响应 |
 | 6004 | ORDER_STATUS_INVALID | 订单状态不允许当前操作 | 模拟支付：订单已关闭/已过期，或并发状态变化导致支付落空 |
 
@@ -728,7 +809,8 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 | 路径 | 说明 |
 | --- | --- |
 | `GET /actuator/health` | 健康检查，包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件；`redis` 由自定义 `RedisPingHealthIndicator` 只发送 PING，避免旧版 Redis 的 INFO 输出导致误报；`rabbit` 由 Spring Boot AMQP 健康检查提供 |
-| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.3.0`、`stage=day3` |
+| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.4.0`、`stage=day4` |
+| `GET /actuator/metrics` | Actuator 指标列表，暴露 `http.server.requests` 等指标；可通过 `/actuator/metrics/http.server.requests` 查看调用次数与耗时 |
 | `GET /v3/api-docs` | OpenAPI 3 JSON |
 | `GET /doc.html` | Knife4j 页面 |
 | `http://localhost:15672` | RabbitMQ 管理台（本地默认 `seckill` / `seckill123`），非 Spring Boot 端点 |
@@ -749,3 +831,4 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 - **2026-12-23 · Day 1**：首次发布。认证、活动查询、管理端创建/发布、缓存与实时库存接口；统一错误码与文档。
 - **2026-12-24 · Day 2**：新增抢购下单、单条订单查询、我的订单分页、管理端活动统计接口；补充 `QUEUED` 异步语义、订单状态、幂等与限流错误码说明、RabbitMQ 消息与拓扑、调用示例；健康检查加入 RabbitMQ。
 - **2026-12-24 · Day 3**：新增模拟支付 `POST /api/v1/orders/{orderNo}/pay` 与我的优惠券 `GET /api/v1/users/me/coupons`；启用 `6004`；添加 TTL + DLX 延迟关单、兜底扫描、afterCommit 发送、支付/关单并发与失败处理说明；补充延迟/关单/死信队列拓扑和 Day 3 调用示例。
+- **2026-12-25 · Day 4**：新增管理端活动编辑 `PUT /api/v1/admin/activities/{id}` 与缓存失效；所有响应增加 `traceId`，支持 `X-Trace-Id`；限流升级为 1 秒滑动窗口；统计接口增加 `dbStockConsistent` / `redisStockConsistent`；补充参数校验、Actuator metrics、活动结束边界、库存 Key 缺失等行为与错误码说明；接口文档标题更新为 Day 1–Day 4。
