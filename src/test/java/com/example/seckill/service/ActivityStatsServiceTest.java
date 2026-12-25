@@ -19,8 +19,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -73,6 +75,8 @@ class ActivityStatsServiceTest {
         assertEquals(100L, stats.getPendingCount());
         assertEquals(0L, stats.getPaidCount());
         assertEquals(0L, stats.getClosedCount());
+        assertTrue(stats.getDbStockConsistent());
+        assertTrue(stats.getRedisStockConsistent());
     }
 
     @Test
@@ -92,7 +96,52 @@ class ActivityStatsServiceTest {
         assertNull(stats.getRedisStock());
         assertNull(stats.getRedisUsers());
         assertEquals(1L, stats.getOrderCount());
+        assertTrue(stats.getDbStockConsistent());
+        assertNull(stats.getRedisStockConsistent());
         verify(redisTemplate, never()).opsForSet();
+    }
+
+    @Test
+    void inconsistentStockIsReported() {
+        when(activityMapper.selectById(1L)).thenReturn(new Activity());
+        SeckillCoupon coupon = new SeckillCoupon();
+        coupon.setTotalStock(100);
+        coupon.setAvailableStock(0);
+        when(seckillCouponMapper.selectOne(any())).thenReturn(coupon);
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(RedisKeys.stockKey(1L))).thenReturn("5");
+        when(redisTemplate.opsForSet()).thenReturn(setOperations);
+        when(setOperations.size(RedisKeys.usersKey(1L))).thenReturn(90L);
+        when(orderMapper.selectCount(any())).thenReturn(100L, 90L, 0L, 10L);
+
+        ActivityStatsVO stats = activityStatsService.getStats(1L);
+
+        assertEquals(100, stats.getTotalStock());
+        assertEquals(0, stats.getDbStock());
+        assertEquals(5L, stats.getRedisStock());
+        assertEquals(90L, stats.getRedisUsers());
+        assertFalse(stats.getDbStockConsistent());
+        assertFalse(stats.getRedisStockConsistent());
+    }
+
+    @Test
+    void partialRedisFailureClearsAllRedisFields() {
+        when(activityMapper.selectById(1L)).thenReturn(new Activity());
+        SeckillCoupon coupon = new SeckillCoupon();
+        coupon.setTotalStock(100);
+        coupon.setAvailableStock(50);
+        when(seckillCouponMapper.selectOne(any())).thenReturn(coupon);
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(RedisKeys.stockKey(1L))).thenReturn("50");
+        when(redisTemplate.opsForSet()).thenThrow(new RuntimeException("redis set failed"));
+        when(orderMapper.selectCount(any())).thenReturn(50L, 50L, 0L, 0L);
+
+        ActivityStatsVO stats = activityStatsService.getStats(1L);
+
+        assertNull(stats.getRedisStock());
+        assertNull(stats.getRedisUsers());
+        assertTrue(stats.getDbStockConsistent());
+        assertNull(stats.getRedisStockConsistent());
     }
 
     @Test

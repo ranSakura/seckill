@@ -159,6 +159,28 @@ class SeckillServiceTest {
     }
 
     @Test
+    void activityEndingBetweenCheckAndLuaTriggersCompensation() {
+        stubAllowedUser();
+        ActivityVO activity = publishedActivity();
+        when(activityService.getActivityDetail(ACTIVITY_ID)).thenReturn(activity);
+        when(orderNoGenerator.nextOrderNo()).thenReturn(ORDER_NO);
+        when(redisLuaScripts.executeSeckill(eq(ACTIVITY_ID), eq(USER_ID), eq(ORDER_NO), anyLong()))
+                .thenAnswer(invocation -> {
+                    activity.setEndTime(LocalDateTime.now().minusSeconds(1));
+                    return 0L;
+                });
+        when(redisLuaScripts.executeRollback(ACTIVITY_ID, USER_ID, ORDER_NO)).thenReturn(1L);
+
+        BizException exception = assertThrows(BizException.class,
+                () -> seckillService.seckill(ACTIVITY_ID, USER_ID));
+
+        assertEquals(ErrorCode.ACTIVITY_ENDED, exception.getErrorCode());
+        verify(redisLuaScripts).executeRollback(ACTIVITY_ID, USER_ID, ORDER_NO);
+        verify(redisTemplate).delete(RedisKeys.queuedOrderKey(ORDER_NO));
+        verify(orderMessageProducer, never()).send(any(OrderMessage.class));
+    }
+
+    @Test
     void soldOutLuaResultIsRejected() {
         stubAllowedUser();
         when(activityService.getActivityDetail(ACTIVITY_ID)).thenReturn(publishedActivity());
