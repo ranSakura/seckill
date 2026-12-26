@@ -17,9 +17,12 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -152,6 +155,17 @@ class ActivityStatsServiceTest {
                 () -> activityStatsService.getStats(1L));
 
         assertEquals(ErrorCode.NOT_FOUND, exception.getErrorCode());
+    }
+
+    @Test
+    void getStatsUsesRepeatableReadSnapshot() throws NoSuchMethodException {
+        Transactional transaction = ActivityStatsService.class
+                .getMethod("getStats", Long.class)
+                .getAnnotation(Transactional.class);
+
+        assertNotNull(transaction);
+        assertTrue(transaction.readOnly());
+        assertEquals(Isolation.REPEATABLE_READ, transaction.isolation());
     }
 
     @Test

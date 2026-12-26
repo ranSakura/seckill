@@ -331,9 +331,9 @@ def test_actuator(api, runner):
 
     info = api.request("GET", "/actuator/info")
     app = (info.payload or {}).get("app") or {}
-    runner.check("Actuator info 暴露版本 0.4.0 与阶段 day4",
-                 info.status == 200 and app.get("version") == "0.4.0"
-                 and app.get("stage") == "day4", _dump(info.payload))
+    runner.check("Actuator info 暴露版本 0.5.0 与阶段 day5",
+                 info.status == 200 and app.get("version") == "0.5.0"
+                 and app.get("stage") == "day5", _dump(info.payload))
 
     metrics = api.request("GET", "/actuator/metrics")
     names = (metrics.payload or {}).get("names") or []

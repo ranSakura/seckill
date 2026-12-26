@@ -12,19 +12,24 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -49,16 +54,18 @@ class OrderCreationServiceTest {
     }
 
     @Test
-    void createsOrderAfterCasStockDecrease() {
+    void insertsOrderBeforeCasStockDecreaseInOneTransaction() {
         when(orderMapper.selectByOrderNo("S1")).thenReturn(null);
-        when(seckillCouponMapper.decreaseStock(5L, 1L)).thenReturn(1);
         when(orderMapper.insert(any(Order.class))).thenReturn(1);
+        when(seckillCouponMapper.decreaseStock(5L, 1L)).thenReturn(1);
 
         LocalDateTime before = LocalDateTime.now().plusMinutes(29);
         orderCreationService.createOrder(message());
 
         ArgumentCaptor<Order> captor = ArgumentCaptor.forClass(Order.class);
-        verify(orderMapper).insert(captor.capture());
+        InOrder inOrder = inOrder(orderMapper, seckillCouponMapper);
+        inOrder.verify(orderMapper).insert(captor.capture());
+        inOrder.verify(seckillCouponMapper).decreaseStock(5L, 1L);
         Order saved = captor.getValue();
         assertEquals("S1", saved.getOrderNo());
         assertEquals(2L, saved.getUserId());
@@ -76,6 +83,16 @@ class OrderCreationServiceTest {
     }
 
     @Test
+    void createOrderUsesRollbackForExceptionTransaction() throws NoSuchMethodException {
+        Transactional transaction = OrderCreationService.class
+                .getMethod("createOrder", OrderMessage.class)
+                .getAnnotation(Transactional.class);
+
+        assertNotNull(transaction);
+        assertTrue(Arrays.asList(transaction.rollbackFor()).contains(Exception.class));
+    }
+
+    @Test
     void existingOrderNoIsIdempotentAndSkipsStockChange() {
         when(orderMapper.selectByOrderNo("S1")).thenReturn(new Order());
 
@@ -87,15 +104,17 @@ class OrderCreationServiceTest {
     }
 
     @Test
-    void databaseStockExhaustedThrowsBizException() {
+    void databaseStockExhaustedThrowsBizExceptionForTransactionRollback() {
         when(orderMapper.selectByOrderNo("S1")).thenReturn(null);
+        when(orderMapper.insert(any(Order.class))).thenReturn(1);
         when(seckillCouponMapper.decreaseStock(5L, 1L)).thenReturn(0);
 
         BizException exception = assertThrows(BizException.class,
                 () -> orderCreationService.createOrder(message()));
 
         assertEquals(ErrorCode.STOCK_EMPTY, exception.getErrorCode());
-        verify(orderMapper, never()).insert(any(Order.class));
+        verify(orderMapper).insert(any(Order.class));
+        verify(seckillCouponMapper).decreaseStock(5L, 1L);
         verify(eventPublisher, never()).publishEvent(any(Object.class));
     }
 
