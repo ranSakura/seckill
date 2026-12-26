@@ -1,6 +1,16 @@
 server:
   port: 8080
   shutdown: graceful
+  tomcat:
+    mbeanregistry:
+      enabled: true
+    # 300/500 并发下默认 200 线程会打满并出现连接拒绝/排队。
+    # 提高到 800 线程，4 个 acceptor 加速突发连接接入，1000 backlog 吸收初始连接峰值。
+    threads:
+      max: 800
+      min-spare: 100
+    accept-count: 1000
+    acceptor-thread-count: 4
 
 spring:
   application:
@@ -91,8 +101,8 @@ management:
 info:
   app:
     name: seckill-system
-    version: 0.4.0
-    stage: day4
+    version: 0.5.0
+    stage: day5
 
 seckill:
   jwt:

@@ -99,6 +99,9 @@ public class OrderMessageConsumer {
     }
 
     private void onSuccess(OrderMessage message, Channel channel, long deliveryTag) {
+        // createOrder 的事务已提交，这里的成功日志不再占用数据库行锁。
+        log.info("订单创建成功: orderNo={}, userId={}, activityId={}",
+                message.getOrderNo(), message.getUserId(), message.getActivityId());
         deleteQueuedBestEffort(message.getOrderNo());
         ack(channel, deliveryTag);
     }

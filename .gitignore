@@ -19,6 +19,7 @@ Thumbs.db
 logs/
 .env
 .tmp/
+jmeter/users.csv
 
 # ---------- Test / coverage ----------
 jacoco.exec

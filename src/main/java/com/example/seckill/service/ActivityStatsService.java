@@ -17,6 +17,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 /**
@@ -32,6 +34,11 @@ public class ActivityStatsService {
     private final OrderMapper orderMapper;
     private final StringRedisTemplate redisTemplate;
 
+    /**
+     * 对账读取使用同一个只读事务（REPEATABLE READ）建立一致性快照，
+     * 避免并发建单/关单时多次 COUNT 和库存读取落在不同时间点，产生“假不一致”告警。
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ActivityStatsVO getStats(Long activityId) {
         if (activityId == null || activityId <= 0) {
             throw new BizException(ErrorCode.PARAM_ERROR, "活动ID不合法");

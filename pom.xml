@@ -13,9 +13,9 @@
 
     <groupId>com.example</groupId>
     <artifactId>seckill-system</artifactId>
-    <version>0.4.0</version>
+    <version>0.5.0</version>
     <name>seckill-system</name>
-    <description>Spring Boot 秒杀系统 - Day 4 稳定性与工程化</description>
+    <description>Spring Boot 秒杀系统 - Day 5 压测与性能优化</description>
 
     <properties>
         <java.version>17</java.version>
