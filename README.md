@@ -2,7 +2,7 @@
 
 一个面向校招/实习后端岗位的完整秒杀项目：采用 Spring Boot 单体分层架构，聚焦高并发场景下的库存一致性、幂等、可靠性与可观测性设计。
 
-> 当前进度：**Day 1–Day 4 已完成**。Day 2 接入 Redis + Lua 原子预扣、一人一单、幂等下单映射、RabbitMQ 异步订单与订单查询；Day 3 加入模拟支付与发券、TTL + DLX 延迟关单、DB/Redis 库存回补、兜底扫描和死信处理；Day 4 完成 Redis + Lua 滑动窗口限流、活动编辑与缓存失效、traceId/统一异常/参数校验、Actuator 指标、库存一致性核对 SQL、竞态边界检查与代码重构。项目已在 Docker Compose（MySQL 8.0 + Redis 7.2 + RabbitMQ 3.13）下完成真实验收：**111 个单元测试通过、Day 4 验收 59/59、Day 3 验收 61/61、Day 1 冒烟回归 44/44、Day 2 验收 47/47（阶段记录）**；数据库库存恒等式核对全部通过。Day 4 详细记录见 [docs/day4-report.md](docs/day4-report.md)，Day 3 的 `DATETIME(6)` 精度问题复盘见 [docs/day3-report.md](docs/day3-report.md)。
+> 当前进度：**Day 1–Day 5 已完成**（`v0.5.0 / day5`）。Day 1–Day 4 完成了登录与活动基础、Redis + Lua 原子预扣与 RabbitMQ 异步下单、TTL + DLX 延迟关单/支付发券/补偿与死信、滑动窗口限流、缓存失效、traceId/统一异常/参数校验与统计一致性；Day 5 建立 JMeter 压测、失败分类与资源监控流程，完成 100/300/500 并发基线、瓶颈分析、订单事务与统计快照优化、Tomcat 接入参数调整和超卖专项验证。最终版本：**113 个单元测试通过；Day 1/2/3/4 验收 44/47/61/59 全部通过；一致性 SQL 检查活动 1–65 全部 OK；最终配置在 300/500 并发下的连接拒绝从基线 104/413 次降到 14/155 次**。Day 5 的实测数据、吞吐波动与未解决瓶颈见 [docs/pressure-test-report.md](docs/pressure-test-report.md)；Day 4 记录见 [docs/day4-report.md](docs/day4-report.md)，Day 3 的 `DATETIME(6)` 精度问题复盘见 [docs/day3-report.md](docs/day3-report.md)。
 
 ## 文档怎么读
 
@@ -15,6 +15,7 @@
 | [docs/resume-project.md](docs/resume-project.md) | **简历 / 面试官** | PROJECT 经历写法、核心亮点、量化结果、面试讲述提纲 |
 | [docs/architecture.md](docs/architecture.md) | 技术参考 | 架构图、请求流程、数据模型、Redis/Lua、一致性与失败处理 |
 | [docs/api.md](docs/api.md) | 技术参考 / 联调 | 全部接口、参数、响应、错误码与调用示例 |
+| [docs/pressure-test-report.md](docs/pressure-test-report.md) | 验收记录 | Day 5 压测方法、100/300/500 基线、瓶颈分析、优化对比、正确性验证与复现 |
 | [docs/day4-report.md](docs/day4-report.md) | 验收记录 | Day 4 稳定性与工程化验收、缺陷复盘、复现步骤 |
 | [docs/day3-report.md](docs/day3-report.md) | 验收记录 | Day 3 验收证据、延迟关单精度问题复盘、复现步骤 |
 | [docs/day2-report.md](docs/day2-report.md) | 验收记录 | Day 2 并发与异步订单验收（历史） |
@@ -47,7 +48,7 @@
 - **订单查询**：单条订单查询（未落库时可返回 `QUEUED` 排队快照）与我的订单分页查询；只允许查看本人订单
 - **管理端对账统计**：返回 DB/Redis 库存、Redis 已购人数与各状态订单数
 - **订单表与初始化 SQL**：新增 `t_order`，初始化脚本支持重复执行
-- **测试与验收（Day 2 阶段记录）**：当时 54 个测试（JUnit 5 + Mockito）+ Day 2 并发验收脚本（47 项检查）+ Day 1 冒烟回归；Day 4 加入后全量单测为 111 个，见下文“当前验证结果”
+- **测试与验收（Day 2 阶段记录）**：当时 54 个测试（JUnit 5 + Mockito）+ Day 2 并发验收脚本（47 项检查）+ Day 1 冒烟回归；Day 5 后全量单测为 113 个，见下文“当前验证结果”
 
 ### Day 3 支付、关单与补偿
 
@@ -60,7 +61,7 @@
 - **模拟支付与发券**：支付入口用 `SELECT ... FOR UPDATE` 锁定订单行，关单入口用 CAS 更新；两者由 InnoDB 行锁串行化。支付成功在同一事务中更新订单状态并插入一张 `t_user_coupon`；重复支付幂等返回成功且不重复发券；已关闭/已过期支付返回 `6004`
 - **我的优惠券**：分页查询本人优惠券（面值、状态、领取时间），支持 `UNUSED/USED/EXPIRED` 状态展示
 - **时间精度修复**：`t_order.expire_at/paid_at/closed_at` 使用 `DATETIME(6)`；旧库初始化脚本包含可重复执行的 `ALTER TABLE` 升级语句，避免延迟消息早到时被误判为“无需关单”而丢消息
-- **测试与验收（Day 3 阶段记录）**：当时 89 个单元测试（Day 1 17 + Day 2 37 + Day 3 35）、Day 3 全链路验收脚本 61 项检查、Day 1 冒烟回归 44 项；Day 4 加入后全量 111 个测试
+- **测试与验收（Day 3 阶段记录）**：当时 89 个单元测试（Day 1 17 + Day 2 37 + Day 3 35）、Day 3 全链路验收脚本 61 项检查、Day 1 冒烟回归 44 项；Day 5 后全量 113 个测试（Day 5 新增 2 个事务/快照测试）
 
 ### Day 4 稳定性与工程化
 
@@ -72,7 +73,17 @@
 - **Actuator 可观测性**：暴露 `health / info / metrics`；`/actuator/health` 汇总 db、redis、rabbit 等组件，`/actuator/metrics/http.server.requests` 可查看调用指标
 - **统计对账增强**：`GET /api/v1/admin/activities/{id}/stats` 增加 `dbStockConsistent`（`total_stock == available_stock + pending + paid`）与 `redisStockConsistent`（Redis 库存 == DB 可用库存）；新增只读 SQL 脚本 `scripts/consistency-check.sql` 核对库存恒等式、孤儿数据与重复订单
 - **竞态与边界**：抢购在 Lua 预扣成功后再次检查活动是否刚刚结束，若结束则回滚 Redis 预扣并返回 `6002`；Redis 库存键缺失时返回 `5000` 而非降级到数据库；Day 3 的支付/关单并发、关单后支付等场景继续由回归验收覆盖
-- **测试与验收**：Day 4 新增/调整 22 个单测，全量 111 个；`scripts/day4-acceptance-test.py` 59 项检查通过；数据库一致性 SQL 所有活动库存恒等式检查通过
+- **测试与验收**：Day 4 新增/调整 22 个单测，当时全量 111 个（Day 5 新增 2 个后为 113 个）；`scripts/day4-acceptance-test.py` 59 项检查通过；数据库一致性 SQL 所有活动库存恒等式检查通过
+
+### Day 5 压测、瓶颈分析与优化
+
+- **压测工具链**：新增 `jmeter/seckill.jmx`、`scripts/day5-prepare-users.py`（批量准备独立用户与 token）和 `scripts/day5-run-load.py`（创建/预热活动、驱动 JMeter、解析 JTL、按失败类型分类、等待订单落库与 `pending` 归零、采样 Tomcat/Hikari/CPU/堆/RabbitMQ 队列）；`jmeter/users.csv` 含登录 token，已被 `.gitignore` 忽略
+- **基线（Day 4 代码，Tomcat 默认 200 线程）**：100/300/500 并发各 4500 个请求；300/500 并发分别有 104/413 个请求因连接拒绝失败，失败集中在突发开始后的几十到几百毫秒；订单消息消费落库时间跨度约 39–46 秒，订单队列峰值约 3.8k–4.2k
+- **瓶颈结论**：入口侧是 Tomcat 线程池/接入队列打满；消费侧是同一活动优惠券单行的库存扣减与关单回补行锁把订单落库串行化（`performance_schema` 显示扣减 UPDATE 平均约 52ms、锁等待累计约 686s）；统计接口多次独立读取不能构成一致快照；同时存在同机压测噪声
+- **优化**：`OrderCreationService` 调整为先插入订单、再做库存 CAS 扣减（失败抛出业务异常整体回滚），成功日志从事务内移到 `OrderMessageConsumer` 事务提交后的成功分支；`ActivityStatsService.getStats` 增加只读 `REPEATABLE_READ` 事务；Tomcat 调整为 `max=800 / min-spare=100 / accept-count=1000 / acceptor-thread-count=4`；压测脚本增加失败分类与 `--settle-timeout` 结算核对
+- **最终结果（v0.5.0/day5）**：100/300/500 并发成功率为 100%、99.69%（4486/4500，14 个连接拒绝）、96.56%（4345/4500，155 个连接拒绝），基线为 100%、97.69%（104 个拒绝）、90.82%（413 个拒绝）；吞吐与延迟受同机共享噪声影响（100 warm 约 789 req/s、300 约 737 req/s、500 约 1044 req/s），不宣称全面提升，也不代表生产容量
+- **超卖专项**：库存 100、4500 次不同用户请求，恰好 100 个成功，其余 4400 个是业务售罄响应（无连接拒绝）；100 个订单最终全部关闭、库存恢复到 100
+- **回归与验证**：`113` 个单测通过；Day 1/2/3/4 验收 44/47/61/59 全通过；一致性 SQL 覆盖活动 1–65 无异常；覆盖范围与限制（剩余连接拒绝、单行锁、单机短突发、无持续压测/故障注入）见 [docs/pressure-test-report.md](docs/pressure-test-report.md)
 
 ## 技术栈
 
@@ -88,7 +99,7 @@
 | 接口文档 | Knife4j 4.5.0（OpenAPI 3） | 访问 `/doc.html` |
 | 构建 | Maven Wrapper（Maven 3.9.11） | 无需预装 Maven |
 | 本地编排 | Docker Compose | MySQL 8.0、Redis 7.2、RabbitMQ 3.13 |
-| 测试 | JUnit 5 + Mockito；Python 3 验收脚本 | 脚本只使用标准库 |
+| 测试 | JUnit 5 + Mockito；Python 3 验收脚本；JMeter 5.6.3 | Python 验收脚本只使用标准库；Day 5 压测使用 JMeter |
 
 > Day 2 起秒杀链路依赖 RabbitMQ。启动应用前请确认 `seckill-rabbitmq` 为 `healthy`；应用健康检查会包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件。Day 4 额外暴露 `/actuator/info` 与 `/actuator/metrics`，并支持通过 `X-Trace-Id` 客户端传入或自动生成请求 traceId。
 
@@ -134,7 +145,8 @@ Controller ──▶ Service ──▶ Mapper ──▶ MySQL
 
 - JDK 17+
 - Docker + Docker Compose v2（也可使用本机 MySQL 8.0.16+、Redis 6+ 与 RabbitMQ）
-- Python 3.8+（仅验收脚本需要；可选）
+- Python 3.8+（仅验收脚本和 Day 5 压测准备/执行脚本需要；可选）
+- JMeter 5.6.3（可选，仅 Day 5 压测需要；`day5-run-load.py` 可用 `--jmeter-home` 指定）
 - 不需要预装 Maven，仓库自带 Maven Wrapper
 
 ### 1. 启动中间件（Docker Compose）
@@ -173,7 +185,7 @@ Windows PowerShell：
 .\mvnw.cmd spring-boot:run
 ```
 
-默认连接 `localhost:3306`（用户 `root`、密码 `root123`）、`localhost:6379` 和 RabbitMQ `localhost:5672`（`seckill` / `seckill123`），与 Compose 默认值一致。启动成功后：
+默认连接 `localhost:3306`（用户 `root`、密码 `root123`）、`localhost:6379` 和 RabbitMQ `localhost:5672`（`seckill` / `seckill123`），与 Compose 默认值一致。如果本机端口被占用（例如 Windows 保留了某些端口段），可以用 `REDIS_PORT`、`RABBITMQ_PORT` 等环境变量覆盖；本文档的 Day 5 实测环境使用 Redis 16379、RabbitMQ 35672，验收脚本通过 `--redis-port 16379` 适配，RabbitMQ 管理台仍为 15672。启动成功后：
 
 | 入口 | 地址 |
 | --- | --- |
@@ -307,9 +319,10 @@ $env:RABBITMQ_VHOST = '/'
 
 # Day 1 端到端冒烟（需要应用已启动，默认访问 localhost:8080 和 localhost:6379）
 python scripts/day1-smoke-test.py
+python scripts/day1-smoke-test.py --redis-port 16379   # Redis 映射到 16379 时
 
-# Day 2 端到端与并发验收（需要应用已启动，默认访问 localhost:8080、
-# MySQL 3306、Redis 6379，以及 RabbitMQ 管理 API http://localhost:15672）
+# Day 2 端到端与并发验收（需要应用已启动；只访问 HTTP API 和
+# RabbitMQ 管理 API http://localhost:15672，不直连 MySQL/Redis）
 python scripts/day2-acceptance-test.py
 
 # Day 3 支付、发券、超时关单、并发支付/关单与死信验收（约 35 秒，含一次 30 秒等待）
@@ -317,7 +330,19 @@ python scripts/day3-acceptance-test.py
 
 # Day 4 稳定性与工程化验收（Actuator、traceId、缓存失效、滑动窗口、竞态）
 python scripts/day4-acceptance-test.py
+python scripts/day4-acceptance-test.py --redis-port 16379  # Redis 映射到 16379 时
+
+# Day 5 压测（需要应用已启动、JMeter 5.6.3、JDK 17；先生成一次用户 CSV）
+python -X utf8 scripts/day5-prepare-users.py --users 4500 --concurrency 32
+python -X utf8 scripts/day5-run-load.py --threads 100 --loops 45 --label baseline-100 --settle-timeout 120
+python -X utf8 scripts/day5-run-load.py --threads 300 --loops 15 --label optimized-v2-300 --settle-timeout 120
+python -X utf8 scripts/day5-run-load.py --threads 500 --loops 9 --label optimized-v2-500 --settle-timeout 120
+
+# Day 5 超卖专项（库存 100、4500 次不同用户请求）
+python -X utf8 scripts/day5-run-load.py --threads 100 --loops 45 --stock 100 --label correctness-oversell-stock100 --settle-timeout 120
 ```
+
+Day 5 压测报告、环境（本机端口映射、JDK 17）和完整复现步骤见 [docs/pressure-test-report.md](docs/pressure-test-report.md)。`day5-run-load.py` 会自动探测 `../.tmp/apache-jmeter-5.6.3` 与 JDK 17，也可用 `--jmeter-home`、`--java-home`、`--users-csv` 覆盖；`jmeter/users.csv` 含 token，不进入仓库。
 
 Day 4 验收结束后可执行只读 SQL 核对库存恒等式与孤儿数据（Windows 可加 `--table` 查看表格；脚本只读，不会修改数据）：
 
@@ -335,7 +360,7 @@ python scripts/day2-acceptance-test.py --skip-rabbit
 
 `--base-url`、`--admin-username`、`--admin-password`、`--users`（默认 200）、`--stock`（默认 100）、`--worker-threads`（默认 16）、`--rabbit-management-url`（默认 `http://127.0.0.1:15672`）、`--rabbit-user`、`--rabbit-password`、`--skip-rabbit`。`--users` 必须大于等于 `--stock`；脚本会写入测试用户和活动，且不做数据清理。
 
-Day 3 脚本常用参数（同样默认访问 8080、MySQL 3306、Redis 6379、RabbitMQ 管理台；完整参数见 `--help`）：
+Day 3 脚本常用参数（同样默认访问 8080 和 RabbitMQ 管理台，不直连 MySQL/Redis；完整参数见 `--help`）：
 
 ```bash
 python scripts/day3-acceptance-test.py --help
@@ -345,20 +370,23 @@ python scripts/day3-acceptance-test.py --skip-rabbit
 
 脚本会创建测试用户、活动与订单，等待订单接近 `expire_at` 后并发触发支付/关单，并轮询订单终态（关单等待最长约 40 秒，整个脚本通常约 35 秒），最后向死信队列故意注入一条非法消息（不做数据清理）。若修改 `pay-timeout`，需要同步传入 `--delay-ttl-ms`。
 
+> Day 2 脚本会检查订单队列和死信队列均为空。若刚跑过 Day 3，请先清空管理台中的 `seckill.order.dlx.queue`（或先跑 Day 2 再跑 Day 3）；否则 Day 2 会在队列检查项失败。这是验收脚本的测试约定，不是业务缺陷。
+
 Day 4 脚本默认通过 API 与 Redis TCP 端口完成验收，可用 `--base-url`、`--redis-host`、`--redis-port`、`--admin-username`、`--admin-password` 等参数覆盖，不需要 RabbitMQ 管理 API。若应用使用了非默认 `pay-timeout`，请同步传入 `--pay-timeout-seconds`。
 
-当前验证结果：
+当前验证结果（2026-12-26，v0.5.0/day5）：
 
-- **测试**：`111` 个 JUnit 测试全部通过（Day 1 基础 17 + Day 2 37 + Day 3 35 + Day 4 22：滑动窗口、缓存失效、活动编辑、traceId、异常处理、统计一致性、关单边界回归）。
-- **Day 4 验收**：`59/59` 项检查通过（2026-12-25，v0.4.0，约 18 秒）。覆盖健康检查/info/metrics、traceId 与统一异常、参数校验、空值缓存与随机 TTL、缓存命中/失效、管理端编辑活动、滑动窗口 4290、并发编辑与抢购库存一致、活动结束边界、Redis 库存键缺失安全失败。
-- **Day 3 回归**：`61/61` 项检查通过（v0.4.0 构建后复跑）。
-- **Day 1 回归**：`44/44` 项冒烟检查通过（v0.4.0 构建后复跑）。
-- **Day 2 验收**：`47/47` 项检查通过（Day 2 阶段记录）。默认场景 200 并发用户抢 100 库存，耗时约 0.52 秒，成功 100、售罄 100；100 个订单号与用户均唯一，数据库 `available_stock=0`，无负库存。
-- **一致性核对**：`scripts/consistency-check.sql` 对活动 1–27 核对，所有活动 `stock_identity=OK`、`stock_range=OK`，孤儿订单/优惠券/活动检查均 0 行。
-- **环境**：Windows + Docker Compose，MySQL 8.0.46、Redis 7.2-alpine、RabbitMQ 3.13-management-alpine，三个容器均为 `healthy`；应用使用默认连接参数启动，健康检查所有组件为 `UP`。
-- 详细证据、复现命令与已知限制见 [docs/day4-report.md](docs/day4-report.md)；Day 3 见 [docs/day3-report.md](docs/day3-report.md)；Day 2 见 [docs/day2-report.md](docs/day2-report.md)；Day 1 历史记录见 [docs/day1-report.md](docs/day1-report.md)。
+- **测试**：`113` 个 JUnit 测试全部通过（Day 1 基础 17 + Day 2 37 + Day 3 35 + Day 4 22 + Day 5 2：事务顺序/回滚注解与统计只读事务快照）。
+- **Day 4 验收**：`59/59` 项检查通过（约 17 秒）。覆盖健康检查/info/metrics、traceId 与统一异常、参数校验、空值缓存与随机 TTL、缓存命中/失效、管理端编辑活动、滑动窗口 4290、并发编辑与抢购库存一致、活动结束边界、Redis 库存键缺失安全失败。
+- **Day 3 回归**：`61/61` 项检查通过，支付幂等/并发、延迟关单（0.0s）、资格保留与 DLQ 均通过。
+- **Day 2 验收**：`47/47` 项检查通过（清理 Day 3 故意注入的 DLQ 消息后复跑）。200 并发用户抢 100 库存，成功 100、售罄 100，订单号与用户均唯一；Day 2 历史记录见 [docs/day2-report.md](docs/day2-report.md)。
+- **Day 1 回归**：`44/44` 项冒烟检查通过（本机 Redis 端口 16379 下运行）。
+- **一致性核对**：`scripts/consistency-check.sql` 对活动 1–65 核对，所有活动 `stock_identity=OK`、`stock_range=OK`，孤儿订单/优惠券/活动、重复活跃订单、重复发券检查均 0 行。
+- **Day 5 压测**：100/300/500 并发各 4500 个请求，v0.5.0 最终配置成功率为 100% / 99.69% / 96.56%；超卖专项库存 100 最终恰好 100 个成功；详细数据、吞吐波动与未解决瓶颈见 [docs/pressure-test-report.md](docs/pressure-test-report.md)。
+- **环境**：Windows 单机（JMeter、应用、MySQL、Redis、RabbitMQ 同机），MySQL 8.0.46、Redis 7.2、RabbitMQ 3.13；本机端口映射 Redis 16379、RabbitMQ 35672、管理台 15672，应用使用 JDK 17，健康检查所有组件为 `UP`。
+- 详细证据、复现命令与已知限制见 [docs/pressure-test-report.md](docs/pressure-test-report.md)、[docs/day4-report.md](docs/day4-report.md)、[docs/day3-report.md](docs/day3-report.md) 和 [docs/day1-report.md](docs/day1-report.md)。
 
-> 说明：`day1-smoke-test.py` 与 `day2-acceptance-test.py` 是验收脚本，不是持续压测工具；Day 2 脚本的 200 并发场景用于验证/演练并发一致性，不能替代长期压测与容量评估。
+> 说明：Day 1–Day 4 脚本是功能/并发正确性验收脚本，不是持续压测工具；Day 5 用 JMeter 增加了一次性 100/300/500 并发突发压测、资源监控和压测报告，但仍是单机短时测试，不能替代长时间稳定性压测、容量规划或真实故障注入。
 
 ## 项目结构
 
@@ -368,11 +396,15 @@ seckill/
 ├── db/init.sql               # 建库建表 + 管理员种子（可重复执行）
 ├── pom.xml                   # Maven 工程
 ├── mvnw / mvnw.cmd / .mvn/   # Maven Wrapper
+├── jmeter/
+│   └── seckill.jmx            # Day 5 JMeter 压测计划（jmeter/users.csv 不入库）
 ├── scripts/
 │   ├── day1-smoke-test.py    # Day 1 端到端冒烟脚本
 │   ├── day2-acceptance-test.py # Day 2 功能 + 并发 + RabbitMQ 验收脚本
 │   ├── day3-acceptance-test.py # Day 3 支付/发券/延迟关单/并发与死信验收脚本
 │   ├── day4-acceptance-test.py # Day 4 稳定性、缓存、限流与竞态验收脚本
+│   ├── day5-prepare-users.py # Day 5 批量注册/登录并生成压测用户 CSV
+│   ├── day5-run-load.py      # Day 5 创建活动、执行 JMeter、监控与结算核对
 │   └── consistency-check.sql # DB 库存恒等式、孤儿数据与重复订单只读核对
 ├── src/main/java/com/example/seckill/
 │   ├── SeckillApplication.java
@@ -391,13 +423,14 @@ seckill/
 ├── src/main/resources/
 │   ├── application.yml
 │   └── lua/                  # seckill.lua、rollback.lua、rate_limit.lua、restore_stock.lua
-├── src/test/java/            # JUnit 5 + Mockito 测试（111 个）
+├── src/test/java/            # JUnit 5 + Mockito 测试（113 个）
 └── docs/
     ├── learning-guide.md     # 给自己看的详细学习手册
     ├── backend-fundamentals.md # 后端基础知识与项目映射
     ├── resume-project.md     # 简历项目描述与面试表达
     ├── api.md                # 接口文档
     ├── architecture.md       # 架构与设计说明
+    ├── pressure-test-report.md # Day 5 压测、瓶颈分析、优化对比与正确性验证
     ├── day1-report.md        # Day 1 验收报告（历史）
     ├── day2-report.md        # Day 2 验收报告（历史）
     ├── day3-report.md        # Day 3 验收报告
@@ -418,6 +451,8 @@ seckill/
 - **延迟关单做“双保险”**：订单事务提交后发送 TTL + DLX 延迟消息作为主路径；定时兜底扫描处理消息发送失败或丢失。两者共用 `OrderCloseService` 的 CAS 关单，数据库保证只会关闭一次。代价是支付时限由队列 TTL 决定、修改配置要重建队列，且数据量增长后扫描表需要合适索引/分片。
 - **关单的 DB 与 Redis 回补不做分布式事务**：DB 中“CAS 关单 + 库存回补”在同一事务；Redis 回补放到 `afterCommit`，用补偿标记防重。这样不会出现 DB 未关单但 Redis 先加库存的不可逆错误；Redis 失败时宁可让 Redis 库存偏低并记录待对账，也不把已提交的关单回滚。
 - **支付与关单用数据库行锁 + CAS 串行化**：支付入口先 `SELECT ... FOR UPDATE` 再按状态与 `expire_at` 判断；关单入口直接执行 `UPDATE ... WHERE status=0 AND expire_at <= now`。两者都会锁定同一订单行，因此并发时只会产生一个终态；已支付订单重复支付直接幂等返回，不在事务中重复插券；`t_user_coupon.order_no` 唯一索引是发券幂等的最后防线。
+- **Day 5 的订单事务顺序与统计快照**：`OrderCreationService.createOrder` 仍在一个 `@Transactional(rollbackFor = Exception.class)` 中完成“插入订单 + 库存 CAS 扣减”，先插订单再扣库存，库存不足仍由业务异常回滚全部写入；成功日志移到消费者事务返回之后，避免在事务内做日志 IO。`ActivityStatsService.getStats` 用只读 `REPEATABLE_READ` 事务读取 DB 库存与各状态订单数，修复了基线压测中统计数字因多次独立读取而出现“瞬时不一致”；Redis 仍是一个独立存储，跨存储比较仍需 `settled` 等待或对账。
+- **Day 5 的 Tomcat 接入参数与单行锁取舍**：基线 100 并发时 Tomcat 200 线程打满、300/500 并发出现突发连接拒绝，最终将 `threads.max` 调到 800、`min-spare` 100、`accept-count` 1000、`acceptor-thread-count` 4；拒绝数下降但没有清零，说明仅加线程不是根治。消费侧真正的串行点是同一活动优惠券行的库存扣减/关单回补锁，压测显示它比连接池更早成为瓶颈，因此没有盲目加大连接池或消费者并发，而是在报告中明确列为后续优化方向（批量/分片/更短锁持有时间）。
 
 ## 已知限制
 
@@ -432,10 +467,10 @@ seckill/
 - 管理端支持创建、编辑、发布与统计；编辑仅允许标题、描述、时间、券名、面值和价格，不支持库存调整、下架、删除或历史版本。已发布活动不能修改开始/结束时间；编辑不修改订单、优惠券库存与用户券。
 - 活动详情缓存与数据库之间是最终一致；Redis 不可用时详情展示数据库库存快照，但抢购与限流会 fail-closed 返回 5000，不降级到数据库抢购。若 Redis 数据丢失，`users`/`order` 幂等键也可能丢失，最终仍由数据库唯一索引与库存 CAS 兜底。
 - 更新活动后删除缓存失败会返回 `5000`，但数据库已经提交；此时缓存可能在 TTL 到期前保持旧值，需要重试编辑或等待过期。该行为已在文档中注明，没有引入删除重试队列。
-- 限流为单用户 1 秒滑动窗口，不是全局/活动级或 IP 级限流；统计接口的 DB 计数与 Redis 读取是多次独立读取，不是同一快照，`dbStockConsistent`/`redisStockConsistent` 只表示读取时刻的比较结果，并发写入时可能短暂为 `false`。
+- 限流为单用户 1 秒滑动窗口，不是全局/活动级或 IP 级限流；统计接口的 DB 计数在只读 `REPEATABLE_READ` 事务中读取，但 Redis 库存仍是一次独立读取，`dbStockConsistent`/`redisStockConsistent` 只表示读取时刻的比较结果：在途消息、关单 `afterCommit` 回补等跨存储时序下仍可能短暂为 `false`。
 - `scripts/consistency-check.sql` 只能核对数据库内部恒等式，无法读取 Redis；Redis 与数据库的库存一致性需结合 stats 接口或验收脚本按快照比较。
 - 日志默认 `com.example.seckill: info`；本地需要排查时可临时调回 `debug` 查看 SQL。traceId 仅用于单服务日志关联，尚未接入 Prometheus 指标抓取、分布式链路追踪（如 OpenTelemetry）。
-- 验收脚本不是持续压测/故障注入工具：Day 2 并发场景只验证一次性并发一致性；Day 3 脚本验证了超时关单、并发支付/关单、重复关单和非法关单进 DLQ；Day 4 脚本验证了异常、缓存、滑动窗口与竞态边界，但没有断网、杀 Broker、杀数据库等真实故障注入，也没有长时间稳定性与容量拐点测试。
+- 验收脚本不是持续压测/故障注入工具：Day 2 并发场景只验证一次性并发一致性；Day 3 脚本验证了超时关单、并发支付/关单、重复关单和非法关单进 DLQ；Day 4 脚本验证了异常、缓存、滑动窗口与竞态边界；Day 5 新增同机一次性 JMeter 100/300/500 突发压测和超卖专项，但仍然是单机短时测试：300/500 并发仍分别有 14/155 个初始连接拒绝，消费侧受单活动优惠券行锁限制，吞吐波动大且没有多轮统计；没有断网、杀 Broker、杀数据库等真实故障注入，也没有长时间稳定性与容量拐点测试。
 
 ## 后续迭代
 
@@ -443,5 +478,5 @@ seckill/
 - **支付与优惠券**：接入真实支付渠道与回调验签、退款/关单对账；优惠券核销、过期、折扣计算与用户券状态流转。
 - **结束与对账**：活动结束定时任务、Redis/数据库库存与订单对账、异常修复脚本；多实例下的调度与告警。
 - **限流与安全**：全局/活动级 QPS、IP/用户维度组合限流；生产环境关闭或保护 Knife4j、Actuator 与 RabbitMQ 管理台。
-- **观测与压测**：Prometheus 指标抓取、基于 traceId 的完整链路追踪、P95/P99、真实故障注入、持续压测与瓶颈分析（连接池、Lua、日志、消费者并发）。
+- **观测与压测**：接入 Prometheus 指标抓取和基于 traceId 的完整链路追踪；在 Day 5 已完成同机一次性突发压测和 P95/P99 观测的基础上，补持续/混合场景压测、独立压测机、多轮统计、真实故障注入，并继续优化接入层拒绝和单活动优惠券行锁（批量扣减/分片/更短事务）。
 - **交付与面试准备**：部署说明、项目复盘、简历描述与追问演练（详见 [docs/learning-guide.md](docs/learning-guide.md) 与 [docs/resume-project.md](docs/resume-project.md)）。

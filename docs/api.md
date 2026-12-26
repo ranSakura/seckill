@@ -1,4 +1,4 @@
-# 接口文档（Day 1–Day 4）
+# 接口文档（Day 1–Day 5）
 
 Base URL：`http://localhost:8080`
 
@@ -397,7 +397,7 @@ curl http://localhost:8080/api/v1/auth/me \
 | 优惠券更新失败 | 5000 | `优惠券更新失败，请稍后重试` |
 | 更新成功但删除缓存失败 | 5000 | `活动已更新，但缓存清理失败，请稍后重试` |
 
-## 5. 秒杀、订单与支付（Day 2–Day 4）
+## 5. 秒杀、订单与支付（Day 2–Day 5）
 
 > 秒杀下单是异步流程：`POST /api/v1/seckill/{activityId}/orders` 返回的 `QUEUED` 仅表示 Redis 预扣成功、消息已发出，此时订单尚未写入数据库。后台消费者完成库存 CAS 与订单插入后，单条订单查询会返回 `PENDING`。订单落库后，支付接口可将其从 `PENDING` 转为 `PAID`，超时关单可将其转为 `CLOSED`；状态取值见 5.2 节。
 
@@ -568,7 +568,7 @@ curl http://localhost:8080/api/v1/auth/me \
 
 `GET /api/v1/admin/activities/{id}/stats` · 需要 ADMIN
 
-返回活动总库存、数据库剩余库存、Redis 库存与已购用户数、各状态订单数量以及 Day 4 新增的一致性比较字段；用于对账验收和调试。
+返回活动总库存、数据库剩余库存、Redis 库存与已购用户数、各状态订单数量以及 Day 4 新增、Day 5 明确读取口径的一致性比较字段；用于对账验收和调试。
 
 ```json
 {
@@ -602,7 +602,7 @@ curl http://localhost:8080/api/v1/auth/me \
 | `dbStockConsistent` | 读取时刻的数据库库存恒等式：`totalStock == dbStock + pendingCount + paidCount`；关闭订单（status=2）不计入，因为其库存已回补 |
 | `redisStockConsistent` | 读取时刻 Redis 库存与 DB 可用库存是否相等；`redisStock` 或 `dbStock` 为 `null` 时该字段为 `null` |
 
-说明：数据库计数与 Redis 库存是多次独立读取，不是同一个事务快照；`dbStockConsistent` / `redisStockConsistent` 只代表读取时刻的比较结果，并发写入时可能短暂为 `false`，该接口用于对账与演示，不应当作为强一致依据。Redis 读取异常时，`redisStock` 与 `redisUsers` 均返回 `null`。错误码：`4001` 活动 ID 不合法；`4010` 未登录；`4030` 非管理员；`4040` 活动或优惠券不存在。
+说明：Day 5 起 `getStats` 通过只读的 `REPEATABLE_READ` 事务读取数据库侧数据，活动、优惠券与四种订单计数来自同一个数据库快照，因此 `dbStockConsistent` 不会再因两次 COUNT 之间的订单状态迁移而被误判。Redis 库存与用户数仍是独立读取，且异步消费、关单回补和 queued 快照不参与数据库事务，所以在订单落库/超时关单仍在进行时，`redisStockConsistent` 仍可能短暂为 `false`；最终核对应等待 `pendingCount=0` 且补偿处理完成。`dbStockConsistent` / `redisStockConsistent` 只代表读取时刻的比较结果，该接口用于对账与演示，不应当作为强一致依据。Redis 读取异常时，`redisStock` 与 `redisUsers` 均返回 `null`，两个一致性字段为 `null`。错误码：`4001` 活动 ID 不合法；`4010` 未登录；`4030` 非管理员；`4040` 活动或优惠券不存在。
 
 ### 5.5 异步订单消息与 RabbitMQ 拓扑
 
@@ -809,7 +809,7 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 | 路径 | 说明 |
 | --- | --- |
 | `GET /actuator/health` | 健康检查，包含 `db`、`redis`、`rabbit`、`diskSpace`、`ping` 等组件；`redis` 由自定义 `RedisPingHealthIndicator` 只发送 PING，避免旧版 Redis 的 INFO 输出导致误报；`rabbit` 由 Spring Boot AMQP 健康检查提供 |
-| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.4.0`、`stage=day4` |
+| `GET /actuator/info` | 应用版本与阶段信息，当前为 `version=0.5.0`、`stage=day5` |
 | `GET /actuator/metrics` | Actuator 指标列表，暴露 `http.server.requests` 等指标；可通过 `/actuator/metrics/http.server.requests` 查看调用次数与耗时 |
 | `GET /v3/api-docs` | OpenAPI 3 JSON |
 | `GET /doc.html` | Knife4j 页面 |
@@ -832,3 +832,4 @@ PowerShell 建议直接使用 Knife4j 调试，或使用 `Invoke-RestMethod` 并
 - **2026-12-24 · Day 2**：新增抢购下单、单条订单查询、我的订单分页、管理端活动统计接口；补充 `QUEUED` 异步语义、订单状态、幂等与限流错误码说明、RabbitMQ 消息与拓扑、调用示例；健康检查加入 RabbitMQ。
 - **2026-12-24 · Day 3**：新增模拟支付 `POST /api/v1/orders/{orderNo}/pay` 与我的优惠券 `GET /api/v1/users/me/coupons`；启用 `6004`；添加 TTL + DLX 延迟关单、兜底扫描、afterCommit 发送、支付/关单并发与失败处理说明；补充延迟/关单/死信队列拓扑和 Day 3 调用示例。
 - **2026-12-25 · Day 4**：新增管理端活动编辑 `PUT /api/v1/admin/activities/{id}` 与缓存失效；所有响应增加 `traceId`，支持 `X-Trace-Id`；限流升级为 1 秒滑动窗口；统计接口增加 `dbStockConsistent` / `redisStockConsistent`；补充参数校验、Actuator metrics、活动结束边界、库存 Key 缺失等行为与错误码说明；接口文档标题更新为 Day 1–Day 4。
+- **2026-12-26 · Day 5**：API 契约无新增或变更；`GET /api/v1/admin/activities/{id}/stats` 的数据库侧计数改为同一只读 `REPEATABLE_READ` 事务快照，明确 DB 与 Redis 一致性字段的读取边界；`/actuator/info` 更新为 `version=0.5.0`、`stage=day5`；补充 Day 5 压测与性能报告说明。

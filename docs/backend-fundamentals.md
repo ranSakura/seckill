@@ -462,7 +462,7 @@ Controller  → Service → Mapper → Database
 - **测试断言要“能失败”**：只 assert 非空/不抛异常往往没有价值；要断言具体状态、错误码、副作用次数、顺序。
 - **并发测试**：一次性并发正确性测试能暴露竞态，但不是压测；并发测试要关注线程屏障、超时、清理，避免偶发 flaky。
 - **Mockito subclass mock maker**：项目测试配置使用 subclass mock maker，绕过 inline mock 在部分 JDK/环境下的限制；这是测试基础设施细节，不影响业务。
-- **本项目**：111 个 Unit Tests；Day 1/2/3/4 端到端脚本；`docs/day4-report.md` 等验收报告记录证据。断言数字要能对应脚本/报告，不要凭记忆。
+- **本项目**：113 个 Unit Tests；Day 1/2/3/4 端到端脚本；`docs/day4-report.md`、`docs/pressure-test-report.md` 等验收/压测报告记录证据。断言数字要能对应脚本/报告，不要凭记忆。
 
 ## 12. 工程化：Git、Maven、Docker 与配置
 
@@ -505,7 +505,9 @@ Controller  → Service → Mapper → Database
 - **Little's Law**：并发数 ≈ 吞吐 × 平均延迟（单位一致）。它帮助理解“为什么加线程不一定提升吞吐”。
 - 常见瓶颈：数据库锁/慢 SQL/连接池、Redis 热点 key/大 key/Lua 长脚本、MQ 积压/消费者并发、Tomcat 线程、网络带宽、GC。
 - 优化顺序：先测量，再优化；加索引/减少查询、缓存、连接池、批量处理、异步化；不要凭空猜。
-- 200 并发正确性测试不是压测：它验证“不超卖、不重复、状态收敛”，不能回答“每秒能处理多少请求”。本项目没有做正式压测，所以面试中不能给 QPS 数字；应该说清楚需要 JMeter/wrk + 监控指标。
+- 200 并发正确性测试不是压测：它验证“不超卖、不重复、状态收敛”，不能回答“每秒能处理多少请求”。Day 5 已补一次同机 JMeter 突发压测（100/300/500 并发、每档 4500 请求）：最终配置成功 4500/4486/4345（HTTP 连接拒绝 0/14/155），总吞吐 789.06/736.98/1044.08 req/s，P95 197/741/718 ms、P99 306/832/939 ms。它仍不是生产容量：压测机、应用、数据库、Redis、MQ 在同一台机器争抢 CPU，且是短时突发，非持续/混合场景，300/500 仍有初始入口拒绝。
+- **失败要分类**：HTTP 连接拒绝（入口接收队列/线程饱和）、业务拒绝（如库存不足 `6003`）、限流拒绝（`4290`）和成功必须分开统计；总吞吐包含被拒绝的请求，比较优化前后必须同时看成功数、错误率与 P95/P99，不能说“QPS 提升”而忽略失败率。
+- **Day 5 的瓶颈证据**：`performance_schema` 显示订单创建和关单对同一活动优惠券行的 UPDATE 平均约 52 ms / 21 ms，锁等待时间很长，而 Hikari 活跃连接只有 14–17（上限 30）——瓶颈是单活动优惠券行锁而不是连接池。据此把插订单移到库存 CAS 前、把成功日志移出事务，并给统计加只读 `REPEATABLE_READ` 快照；高并发优化不能只靠“加线程”。
 - 限流是保护系统的手段，不是性能优化；过严会拒绝正常用户，过松会打垮下游。
 
 ## 14. 学习路线与自测
@@ -535,7 +537,7 @@ Controller  → Service → Mapper → Database
 **第 4 周：测试、工程化、观测与面试表达**
 
 - 单元测试/Mockito/集成验收/并发脚本；Git 工作流；Docker Compose；日志与指标。
-- 练习：把 Day 4 验收脚本复跑一遍；读 `day4-report.md`，能讲出“丢失更新缺陷”的现象、根因、修复、验证。
+- 练习：把 Day 1–4 验收脚本复跑一遍；读 `day4-report.md`，能讲出“丢失更新缺陷”的现象、根因、修复、验证；读 `pressure-test-report.md`，能解释基线/优化结果、连接拒绝与业务拒绝的区别、同机压测的噪声和单活动行锁。
 - 输出：按 `resume-project.md` 准备 30 秒/90 秒自述 + 10 个问答，不看稿讲三遍。
 
 ### 14.2 自测题（基础版）
@@ -558,8 +560,8 @@ Controller  → Service → Mapper → Database
 ### 14.3 面试表达提醒
 
 - 先说场景和约束，再说方案，最后说代价/边界；不要只报技术名词。
-- 每个数字都要对应可复现的证据：111 个单元测试、Day 4 验收 59/59、Day 3 61/61、Day 1 44/44、Day 2 阶段 47/47、200 用户/100 库存。
-- 没做过的事情明确说没做：真实支付、真实压测、Prometheus/OpenTelemetry、自动对账、DLQ 自动重放。
+- 每个数字都要对应可复现的证据：113 个单元测试、Day 1/2/3/4 验收 44/47/61/59、一致性 SQL 活动 1–65 全部 OK、Day 5 压测成功 4500/4486/4345（拒绝 0/14/155）与超卖专项 100 成功/4400 业务拒绝。
+- 没做过的事情明确说没做：真实支付、生产级持续/混合场景压测、真实故障注入、Prometheus/OpenTelemetry、自动对账、DLQ 自动重放。Day 5 做的是同机一次性突发压测，不能包装成生产容量结论。
 - 能把“失败路径”讲清楚，比背“高并发架构”更加分。
 
 ## 15. 概念 → 本项目文件速查
@@ -578,7 +580,8 @@ Controller  → Service → Mapper → Database
 | 关单 | `service/OrderCloseService.java`、`task/OrderTimeoutFallbackTask.java`、`resources/lua/restore_stock.lua` | TTL+DLX、CAS、兜底、幂等回补 |
 | 支付发券 | `service/OrderPaymentService.java`、`service/UserCouponQueryService.java` | 行锁 + CAS + 唯一索引 |
 | 统计与一致性 | `service/ActivityStatsService.java`、`scripts/consistency-check.sql` | 一致性标记、SQL 对账 |
-| 测试 | `src/test/java/**`、`scripts/day1~4-*.py` | 111 单测 + 端到端脚本 |
+| 测试 | `src/test/java/**`、`scripts/day1~4-*.py` | 113 单测 + 端到端脚本 |
+| 压测与优化 | `scripts/day5-prepare-users.py`、`scripts/day5-run-load.py`、`jmeter/seckill.jmx`、`docs/pressure-test-report.md` | 100/300/500 并发、资源监控、失败分类与超卖专项 |
 | 配置与运维 | `src/main/resources/application.yml`、`pom.xml`、`docker-compose.yml`、`README.md` | 启动、Actuator、日志级别 |
 
 ## 16. 最后：学基础知识的方法
@@ -591,4 +594,4 @@ Controller  → Service → Mapper → Database
 
 ---
 
-> 相关文档：[README](../README.md) · [学习手册](learning-guide.md) · [架构设计](architecture.md) · [接口文档](api.md) · [Day 4 验收报告](day4-report.md) · [简历与面试](resume-project.md)
+> 相关文档：[README](../README.md) · [学习手册](learning-guide.md) · [架构设计](architecture.md) · [接口文档](api.md) · [Day 4 验收报告](day4-report.md) · [Day 5 压测报告](pressure-test-report.md) · [简历与面试](resume-project.md)
